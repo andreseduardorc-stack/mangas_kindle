@@ -156,6 +156,83 @@ function writeLocal(key: string, value: string): void {
 }
 
 // ---------------------------------------------------------------------------
+// El CDN de las imágenes
+//
+// Olympus muda su CDN cada cierto tiempo. `media.imagesolymp.xyz` dejó de
+// resolver y todo pasó a `img.imolbl1.site`, con las rutas idénticas. Eso dejó
+// inservibles de golpe las ~54.000 URLs del volcado empaquetado, que además se
+// devuelven ANTES que la carga en vivo: el lector se quedaba en blanco pidiendo
+// imágenes a un host que ya no existe, y daba igual que Olympus funcionase.
+//
+// El arreglo no es reescribir el volcado, que volvería a caducar en la próxima
+// mudanza. Es quedarse con la ruta, que no cambia, y ponerle delante el host que
+// Olympus use hoy. Ese host se aprende solo: cada refresco del catálogo en vivo
+// trae portadas con la URL buena.
+// ---------------------------------------------------------------------------
+
+/** El último host conocido. Solo manda hasta que el catálogo diga otro. */
+const CDN_FALLBACK = 'https://img.imolbl1.site';
+const CDN_CACHE_KEY = 'olympus.cdn.v1';
+
+let cdnOrigin: string | null = null;
+
+/**
+ * Cambia el host de una URL de Olympus y deja la ruta intacta.
+ *
+ * Lo que no cuelga de `/comics/` se devuelve tal cual: puede ser un data URI o
+ * una imagen que no es suya, y ahí no hay nada que reescribir.
+ */
+export function swapCdnHost(url: string, cdn: string): string {
+  const i = url.indexOf('/comics/');
+  return i < 0 ? url : cdn + url.slice(i);
+}
+
+/** El host del CDN que Olympus usa ahora mismo. */
+export function currentCdn(): string {
+  cdnOrigin ??= readLocal(CDN_CACHE_KEY) || CDN_FALLBACK;
+  return cdnOrigin;
+}
+
+/** `swapCdnHost` con el host vigente, que es como se usa casi siempre. */
+export function withCurrentCdn(url: string): string {
+  return swapCdnHost(url, currentCdn());
+}
+
+/**
+ * Aprende el host mirando una URL recién llegada del catálogo en vivo.
+ *
+ * Es la única fuente fiable que hay: el día que Olympus vuelva a mudarse, la
+ * primera portada que devuelva ya traerá el host nuevo, y todo lo guardado se
+ * reescribirá solo, sin tocar el código ni volver a desplegar.
+ */
+function rememberCdn(sampleUrl: string | undefined): void {
+  if (!sampleUrl) return;
+  try {
+    const { origin } = new URL(sampleUrl);
+    if (origin === currentCdn()) return;
+    cdnOrigin = origin;
+    writeLocal(CDN_CACHE_KEY, origin);
+  } catch {
+    // No era una URL absoluta: se ignora y sigue valiendo el host que había.
+  }
+}
+
+/**
+ * Portada de reserva, incrustada a propósito.
+ *
+ * La de antes ('/comics/covers/default.webp') devuelve 404 en el CDN nuevo, o
+ * sea que la reserva dependía justo de lo que podía fallar.
+ */
+const PLACEHOLDER_COVER =
+  'data:image/svg+xml;utf8,' +
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 450">' +
+      '<rect width="300" height="450" fill="#2c2b29"/>' +
+      '<text x="150" y="232" text-anchor="middle" fill="#8a8781" ' +
+      'font-family="Georgia,serif" font-size="22">Sin portada</text></svg>'
+  );
+
+// ---------------------------------------------------------------------------
 // Catálogo
 //
 // Olympus rota los slugs: de las 897 series empaquetadas el 7-nov, 210 ya
@@ -210,6 +287,9 @@ export function refreshOlympusCatalog(): Promise<RawOlympusSeriesItem[] | null> 
       const first = await getJson<{
         data: { series: { data: RawOlympusSeriesItem[]; last_page: number } };
       }>('/api/series?page=1&type=comic');
+
+      // La primera portada del catálogo dice qué CDN usa Olympus hoy.
+      rememberCdn(first.data.series.data[0]?.cover);
 
       const lastPage = first.data.series.last_page || 1;
       const rest = Array.from({ length: Math.max(0, lastPage - 1) }, (_, i) => i + 2);
@@ -290,7 +370,7 @@ export function mapOlympusItemToManga(item: RawOlympusSeriesItem): Manga {
     altTitle: 'Olympus Scanlation',
     author: 'Olympus Scans',
     artist: 'Olympus',
-    coverUrl: item.cover || 'https://media.imagesolymp.xyz/comics/covers/default.webp',
+    coverUrl: item.cover ? withCurrentCdn(item.cover) : PLACEHOLDER_COVER,
     description: 'Serie de Olympus Scanlation en español. Abre la ficha para ver la sinopsis real y los capítulos.',
     status: 'ongoing',
     type: isManhwa ? 'manhwa' : 'manga',
@@ -411,7 +491,7 @@ function knownPages(seriesId: string | null, bundleSlug: string, chapterNumber: 
 
   for (const key of candidates) {
     const hit = preloadedPagesData?.[key];
-    if (hit && hit.length > 0) return hit;
+    if (hit && hit.length > 0) return hit.map(withCurrentCdn);
   }
 
   if (seriesId) {
@@ -419,7 +499,9 @@ function knownPages(seriesId: string | null, bundleSlug: string, chapterNumber: 
     if (cached) {
       try {
         const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed as string[];
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return (parsed as string[]).map(withCurrentCdn);
+        }
       } catch {
         // caché corrupta: se ignora
       }
@@ -514,14 +596,25 @@ export async function fetchOlympusChapters(mangaId: string, slug?: string): Prom
 // ---------------------------------------------------------------------------
 
 /**
- * Las URLs reales de las páginas no están en etiquetas `<img>`: viven dentro
- * del payload de Nuxt (`window.__NUXT__`), con las barras escapadas como
- * `/`. Las portadas de "series recomendadas" sí salen como imágenes
- * normales, y se descartan por la ruta `/comics/covers/`.
+ * Saca del HTML de un capítulo las URLs de sus páginas.
+ *
+ * Vienen por duplicado y en dos formas: ya renderizadas en `<img src>` y otra
+ * vez dentro del payload de Nuxt, donde las barras van escapadas. De ahí que lo
+ * primero sea desescapar y lo último quitar las repetidas.
+ *
+ * El dominio del CDN **no** se mira, y es a propósito. Olympus ya lo cambió una
+ * vez: `media.imagesolymp.xyz` dejó de resolver y todo pasó a `img.imolbl1.site`.
+ * Tenerlo clavado aquí fue justo lo que dejó el lector en blanco —el regex no
+ * casaba con nada y cada capítulo devolvía cero páginas—, así que lo que se
+ * reconoce es la forma de la ruta, `/comics/<serie>/<capítulo>/<página>`, que no
+ * ha cambiado en ninguna de las mudanzas.
+ *
+ * Las portadas de "series recomendadas" cuelgan de `/comics/covers/` y se
+ * descartan: salen en la misma página, pero no son del capítulo.
  */
 export function extractPagesFromChapterHtml(html: string): string[] {
   const unescaped = html.replace(/\\u002F/gi, '/');
-  const re = /https:\/\/media\.imagesolymp\.xyz\/comics\/[^"'\s\\]+\.(?:webp|jpe?g|png)/gi;
+  const re = /https:\/\/[a-z0-9.-]+\/comics\/[^"'\s\\<>]+\.(?:webp|jpe?g|png)/gi;
 
   const seen = new Set<string>();
   const pages: string[] = [];
@@ -554,7 +647,7 @@ export async function fetchOlympusChapterPages(
   const curated = OLYMPUS_CHAPTERS[mangaId]?.find(
     (c) => String(c.chapterNumber) === String(chapterNumber) || String(c.chapterNumber) === clean
   );
-  if (curated?.pages?.length) return curated.pages;
+  if (curated?.pages?.length) return curated.pages.map(withCurrentCdn);
 
   // 2. En vivo, a través del proxy. El slug se resuelve ahora, no antes: hace
   //    falta el catálogo fresco porque Olympus los rota.

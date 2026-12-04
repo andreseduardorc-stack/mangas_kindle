@@ -1,6 +1,7 @@
 import type { Manga, Chapter, Bookmark, ReaderSettings, KindleSystemSettings } from '../types';
 import { DEMO_MANGAS, DEMO_CHAPTERS } from './sampleData';
 import { OLYMPUS_MANGAS, OLYMPUS_CHAPTERS } from '../data/olympusMangaData';
+import { withCurrentCdn } from './olympusService';
 
 const STORAGE_KEYS = {
   LIBRARY: 'kindle_manga_library_v2', // bumped to v2 so Olympus takes immediate priority
@@ -30,7 +31,25 @@ export const DEFAULT_SYSTEM_SETTINGS: KindleSystemSettings = {
   deviceSyncTime: 'Sincronizado hoy a las ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
 };
 
+// Las portadas y las páginas guardadas apuntan al CDN que Olympus usaba cuando
+// se hizo el volcado, o cuando el usuario visitó por última vez. Esos hosts
+// caducan (ver el bloque del CDN en olympusService.ts), así que se les pone el
+// vigente AL LEER, que es el único momento en que se sabe cuál es. Hacerlo aquí
+// y no en cada componente que pinte una imagen evita que la próxima mudanza
+// vuelva a dejarlo todo en blanco.
+function conPortadaVigente(m: Manga): Manga {
+  return m.coverUrl ? { ...m, coverUrl: withCurrentCdn(m.coverUrl) } : m;
+}
+
+function conPaginasVigentes(c: Chapter): Chapter {
+  return c.pages?.length ? { ...c, pages: c.pages.map(withCurrentCdn) } : c;
+}
+
 export function loadLibrary(): Manga[] {
+  return leerBiblioteca().map(conPortadaVigente);
+}
+
+function leerBiblioteca(): Manga[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEYS.LIBRARY);
     if (!raw) {
@@ -66,6 +85,10 @@ export function saveLibrary(mangas: Manga[]): void {
 }
 
 export function loadChapters(mangaId: string): Chapter[] {
+  return leerCapitulos(mangaId).map(conPaginasVigentes);
+}
+
+function leerCapitulos(mangaId: string): Chapter[] {
   try {
     // 1. Check localStorage cache first (stores full chapters list including ch 2, 3, etc.)
     const raw = localStorage.getItem(STORAGE_KEYS.CHAPTERS);
