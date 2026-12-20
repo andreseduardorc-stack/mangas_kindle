@@ -1,11 +1,19 @@
-# Kindle Manga & Manhwa Reader (Español)
+# Kindle Manga & Manhwa Reader (Español) — v2
+
+> **Esto es `Mangas_v2`**, copia del proyecto que funciona (`…\Escritorio\mangas`) con la
+> **descarga de capítulos para leer sin conexión** añadida. El original no se toca y sigue
+> siendo el que está publicado. Este tiene git propio sin remoto, y su propio worker
+> (`olympus-proxy-v2`), para que nada de aquí pueda pisar al sitio bueno.
+>
+> Lo nuevo está en «[Leer sin conexión](#leer-sin-conexión)», al final.
 
 Página web para leer **mangas** y **manhwas** en español del catálogo de **Olympus
 Scanlation** (`https://olympusxyz.com/`), con la interfaz, los menús, la estética de tinta
 electrónica (E-Ink) y la ergonomía de un **Amazon Kindle Paperwhite / Oasis**.
 
-Es una página web normal. **Ya no es una PWA instalable**: se quitaron el `manifest.json`, el
-Service Worker, los iconos y las capturas para tiendas.
+Es una página web normal. **No es una PWA instalable**: no hay `manifest.json`, ni iconos, ni
+capturas para tiendas, y eso no ha vuelto. Lo que sí hay ahora es un Service Worker, y para una
+sola cosa: que la página abra cuando no hay red.
 
 ---
 
@@ -184,6 +192,69 @@ npm run build     # comprueba tipos y compila a dist/
 npm run preview   # sirve dist/, también con el proxy
 npm run lint      # oxlint
 ```
+
+---
+
+## Leer sin conexión
+
+Para leer en un avión: antes de salir, se eligen capítulos, se descargan, y en el vuelo se abre
+la misma web sin red y se leen.
+
+**Dónde está el botón.** En la ficha de una serie, uno por capítulo, y un «Los 5 siguientes» en
+la cabecera de la lista. La biblioteca marca las series que tienen capítulos guardados, y los
+ajustes rápidos dicen cuánto ocupan y dejan borrarlo todo.
+
+### Por qué hizo falta tocar el proxy
+
+El CDN de Olympus **no manda cabeceras CORS**. El navegador puede PINTAR sus imágenes en un
+`<img>` —por eso el lector en línea funciona— pero no puede LEER sus bytes, y sin los bytes no
+hay nada que guardar.
+
+De ahí la ruta nueva del worker, `/olympus-img?u=<url>`, que devuelve la imagen con CORS. Solo
+se usa al descargar: mostrar un capítulo en línea sigue yendo directo al CDN, sin pasar por el
+proxy ni gastar su cuota.
+
+**Esa ruta tiene lista blanca de hosts** (`ALLOWED_IMG_HOSTS` en `worker/wrangler.toml`), y no es
+un detalle: sin ella, cualquiera podría usar el worker —y la cuenta de Cloudflare que hay
+detrás— para pedir lo que quisiera a cualquier sitio de internet.
+
+La misma ruta está montada en `vite.config.ts`, así que todo esto se prueba con `npm run dev` o
+`npm run preview` sin desplegar nada.
+
+### Dónde se guardan las páginas, y por qué así
+
+En **IndexedDB** (`src/services/offlineStore.ts`), base `mangas-offline`, con el **id del
+capítulo** por clave. Nunca la URL.
+
+Eso último es la decisión que importa. Olympus mudó su CDN el 2026-12-04 y dejó la web en
+blanco; si lo descargado apuntara a un host concreto, se habría quedado en blanco también, justo
+cuando no hay red para arreglarlo. Guardando los bytes y encontrándolos por el id del capítulo,
+una mudanza del CDN no afecta a lo que ya está descargado. Lo que pase a fallar son las
+descargas NUEVAS, y con un aviso claro: el proxy responde 400 diciendo qué host rechazó.
+
+La otra opción era un Service Worker guardando respuestas opacas en la Cache API, sin tocar el
+worker. Se descartó por lo mismo: la caché va por URL, y además una respuesta opaca no se puede
+inspeccionar, así que no hay forma de distinguir una página bajada de un error de 2 KB.
+
+### La regla del todo o nada
+
+Si falta **una sola página**, el capítulo no queda marcado como descargado: queda incompleto,
+con su botón de reintentar, y lo que se hubiera bajado se borra. En un avión no hay segundo
+intento, y una etiqueta que miente es peor que no tenerla.
+
+Los motivos de fallo se distinguen en pantalla, porque cada uno se arregla distinto: sin
+imágenes publicadas, sin espacio, host de imagen desconocido, o fallo de red.
+
+### Que la página abra sin red
+
+`public/sw.js` se guarda el HTML, el JS y el CSS de la app según se usan. Las páginas de los
+capítulos **no** pasan por ahí: esas están en IndexedDB.
+
+Hay que **haber abierto la web al menos una vez con conexión**. Se cumple solo: nadie descarga
+capítulos sin red.
+
+El espacio es «best effort» mientras el navegador no conceda `navigator.storage.persist()`. La
+app lo pide en la primera descarga y avisa en los ajustes cuando no lo tiene.
 
 ---
 

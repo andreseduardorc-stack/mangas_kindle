@@ -79,6 +79,54 @@ function allowedOrigins(env) {
     .filter(Boolean);
 }
 
+/**
+ * De qué servidores acepta reenviar imágenes la ruta /olympus-img.
+ *
+ * HAY LISTA BLANCA PORQUE SIN ELLA ESTO SERÍA UN PROXY ABIERTO. La ruta recibe
+ * la URL en un parámetro: sin filtrar el host, cualquiera podría usar este
+ * worker —y tu cuenta de Cloudflare— para pedir lo que le diera la gana a
+ * cualquier sitio de internet, con tu nombre delante.
+ *
+ * Y CUANDO OLYMPUS VUELVA A MUDAR SU CDN, esta lista es lo que hay que tocar.
+ * La descarga responderá 400 diciendo qué host rechazó, así que el diagnóstico
+ * es inmediato: se añade, se redespliega y listo. Lo ya descargado no se
+ * entera, porque sus bytes están guardados en el dispositivo.
+ */
+const DEFAULT_IMG_HOSTS = ['img.imolbl1.site', 'media.imagesolymp.xyz'];
+
+function allowedImgHosts(env) {
+  const raw = env?.ALLOWED_IMG_HOSTS;
+  if (!raw) return DEFAULT_IMG_HOSTS;
+  return raw
+    .split(',')
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+/**
+ * Devuelve la URL de la imagen si se puede pedir, o null si no.
+ *
+ * La comparación va por segmentos de dominio, no con un endsWith sobre la
+ * cadena entera: "imolbl1.site.malo.com" termina pareciéndose y no es el CDN.
+ */
+export function imagenPermitida(raw, env) {
+  if (!raw) return null;
+
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+
+  if (url.protocol !== 'https:') return null;
+
+  const host = url.hostname.toLowerCase();
+  const vale = allowedImgHosts(env).some((h) => host === h || host.endsWith('.' + h));
+
+  return vale ? url : null;
+}
+
 function corsHeaders(origin) {
   return {
     'Access-Control-Allow-Origin': origin,
@@ -145,6 +193,40 @@ export default {
     }
 
     const url = new URL(request.url);
+
+    // Las imágenes del CDN. Van por aquí y no directas desde el navegador
+    // porque el CDN no manda cabeceras CORS: el navegador puede PINTAR esas
+    // imágenes en un <img>, pero no leer sus bytes, y sin los bytes no hay
+    // descarga que guardar. Mostrarlas sigue yendo directo al CDN; esta ruta
+    // solo se usa al descargar, que es cuando hacen falta los bytes.
+    if (url.pathname.endsWith('/olympus-img')) {
+      const imagen = imagenPermitida(url.searchParams.get('u'), env);
+      if (!imagen) {
+        const pedido = url.searchParams.get('u') || '(vacío)';
+        return new Response(`Host de imagen no permitido: ${pedido}`, {
+          status: 400,
+          headers: cors,
+        });
+      }
+
+      const img = await fetch(imagen.toString(), {
+        headers: {
+          'User-Agent': BROWSER_UA,
+          Referer: `${ORIGIN}/`,
+          Accept: 'image/avif,image/webp,image/*,*/*;q=0.8',
+        },
+        redirect: 'follow',
+      });
+
+      const cabeceras = new Headers(cors);
+      const tipo = img.headers.get('Content-Type');
+      if (tipo) cabeceras.set('Content-Type', tipo);
+      // Una página de manga no cambia nunca: si cambia, es otra URL.
+      cabeceras.set('Cache-Control', 'public, max-age=31536000, immutable');
+
+      return new Response(img.body, { status: img.status, headers: cabeceras });
+    }
+
     const path = url.pathname.replace(/^\/olympus-api/, '') || '/';
     const upstream = await fetch(`${ORIGIN}${path}${url.search}`, {
       headers: {

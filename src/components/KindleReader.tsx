@@ -17,6 +17,7 @@ import {
   Play,
   Pause,
   BookOpen,
+  Download,
 } from 'lucide-react';
 import type { Manga, Chapter, ReaderSettings, Bookmark, ReadingMode, KindleTheme, FitMode } from '../types';
 import { fetchChapterPages } from '../services/mangaDexApi';
@@ -25,6 +26,7 @@ import {
   fetchOlympusChapterPages,
   fetchOlympusChapters,
 } from '../services/olympusService';
+import { getChapterPageBlobs } from '../services/offlineStore';
 
 interface KindleReaderProps {
   manga: Manga;
@@ -146,9 +148,12 @@ export const KindleReader: React.FC<KindleReaderProps> = ({
   const [chaptersList, setChaptersList] = useState<Chapter[]>(allChapters);
   const [autoScroll, setAutoScroll] = useState<boolean>(false);
   const [autoScrollSpeed, setAutoScrollSpeed] = useState<number>(1.5);
+  const [fromOffline, setFromOffline] = useState<boolean>(false);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const verticalContainerRef = useRef<HTMLDivElement>(null);
+  /** Los blob: que hemos creado para este capítulo, para poder revocarlos. */
+  const objectUrlsRef = useRef<string[]>([]);
 
   // Auto-scroll loop for Manhwa continuous vertical reading
   useEffect(() => {
@@ -190,11 +195,48 @@ export const KindleReader: React.FC<KindleReaderProps> = ({
     }
 
     setPagesError(null);
+    setFromOffline(false);
 
-    if (chapter.pages && chapter.pages.length > 0) {
-      setPages(chapter.pages);
-      setLoadingPages(false);
-    } else {
+    // Lo descargado manda sobre todo lo demás: si está aquí, es que alguien lo
+    // pidió a propósito para leerlo sin red, y puede que ahora mismo no la
+    // haya. Mirar esto primero es lo que hace que la app sirva en un avión.
+    let cancelado = false;
+
+    const revocar = () => {
+      for (const url of objectUrlsRef.current) URL.revokeObjectURL(url);
+      objectUrlsRef.current = [];
+    };
+
+    (async () => {
+      const blobs = await getChapterPageBlobs(chapter.id);
+      if (cancelado) return false;
+
+      if (blobs && blobs.length > 0) {
+        revocar();
+        const urls = blobs.map((b) => URL.createObjectURL(b));
+        objectUrlsRef.current = urls;
+        setPages(urls);
+        setFromOffline(true);
+        setLoadingPages(false);
+        return true;
+      }
+
+      return false;
+    })().then((servidoDeLocal) => {
+      if (cancelado || servidoDeLocal) return;
+      cargarDeLaRed();
+    });
+
+    function cargarDeLaRed() {
+      if (chapter.pages && chapter.pages.length > 0) {
+        setPages(chapter.pages);
+        setLoadingPages(false);
+        return;
+      }
+      pedirPaginas();
+    }
+
+    function pedirPaginas() {
       setLoadingPages(true);
       setPages([]);
 
@@ -221,6 +263,13 @@ export const KindleReader: React.FC<KindleReaderProps> = ({
         })
         .finally(() => setLoadingPages(false));
     }
+
+    return () => {
+      cancelado = true;
+      // Un blob: que no se revoca se queda ocupando memoria hasta recargar la
+      // pestaña, y aquí se crea uno por página.
+      revocar();
+    };
   }, [chapter.id, chapter.chapterNumber]);
 
   // Track scroll position in vertical mode to update Kindle location & progress
@@ -459,6 +508,15 @@ export const KindleReader: React.FC<KindleReaderProps> = ({
               <h2 className="font-serif font-bold text-sm truncate">{manga.title}</h2>
               <p className="text-[11px] font-sans text-[#635f56] truncate">{chapter.title}</p>
             </div>
+            {fromOffline && (
+              <span
+                title="Este capítulo se está leyendo desde el dispositivo, no desde internet"
+                className="flex items-center space-x-1 px-2 py-0.5 rounded bg-[#e0dacb] text-[#33312c] text-[10px] font-sans font-bold"
+              >
+                <Download className="w-3 h-3" />
+                <span>Descargado</span>
+              </span>
+            )}
           </div>
 
           {/* Action Tools */}

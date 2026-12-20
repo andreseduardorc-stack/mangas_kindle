@@ -1,4 +1,6 @@
-name = "olympus-proxy"
+# Otro nombre que el del proxy ya desplegado: este worker es el de Mangas_v2 y
+# no debe pisar al que sirve al sitio que funciona.
+name = "olympus-proxy-v2"
 main = "olympus-proxy.js"
 compatibility_date = "2026-11-14"
 
@@ -12,6 +14,11 @@ compatibility_date = "2026-11-14"
 # Quién puede llamar al proxy desde un navegador, separados por comas.
 # Si se deja vacío, el worker usa la lista que trae el código.
 ALLOWED_ORIGINS = "https://andreseduardorc-stack.github.io,http://localhost:4173,http://localhost:5173,http://127.0.0.1:5300"
+
+# De qué servidores acepta reenviar imágenes la ruta /olympus-img, separados
+# por comas. Esto es lo que hay que tocar cuando Olympus mude otra vez su CDN:
+# hasta entonces la descarga responde 400 diciendo qué host rechazó.
+ALLOWED_IMG_HOSTS = "img.imolbl1.site,media.imagesolymp.xyz"
 
 # Límite de peticiones por IP.
 #

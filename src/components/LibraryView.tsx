@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   LayoutGrid,
   List as ListIcon,
@@ -8,6 +8,9 @@ import {
   Filter,
 } from 'lucide-react';
 import type { Manga } from '../types';
+import { listDownloadedChapters } from '../services/offlineStore';
+
+const mb = (bytes: number) => `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 
 interface LibraryViewProps {
   library: Manga[];
@@ -27,12 +30,35 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const [sort, setSort] = useState<SortOption>('recent');
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
 
+  // Lo descargado se pregunta al almacén, no al campo `downloaded` del manga:
+  // ese campo nunca reflejó nada real y se quedaba desfasado en cuanto se
+  // borraba un capítulo.
+  const [descargado, setDescargado] = useState<Record<string, { caps: number; bytes: number }>>({});
+
+  useEffect(() => {
+    let vivo = true;
+
+    listDownloadedChapters().then((metas) => {
+      if (!vivo) return;
+      const porSerie: Record<string, { caps: number; bytes: number }> = {};
+      for (const m of metas) {
+        const acc = porSerie[m.mangaId] || { caps: 0, bytes: 0 };
+        porSerie[m.mangaId] = { caps: acc.caps + 1, bytes: acc.bytes + m.bytes };
+      }
+      setDescargado(porSerie);
+    });
+
+    return () => {
+      vivo = false;
+    };
+  }, [library]);
+
   // Filter
   const filtered = library.filter((item) => {
     if (!item.inLibrary) return false;
     if (filter === 'mangas') return item.type === 'manga';
     if (filter === 'manhwas') return item.type === 'manhwa';
-    if (filter === 'downloaded') return item.downloaded;
+    if (filter === 'downloaded') return Boolean(descargado[item.id]);
     if (filter === 'reading') return (item.progressPercent || 0) > 0 && (item.progressPercent || 0) < 100;
     return true;
   });
@@ -171,10 +197,10 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   <span className="bg-[#1a1918]/85 backdrop-blur-xs text-white text-[9px] font-sans px-2 py-0.5 rounded-sm uppercase tracking-wider font-semibold">
                     {manga.type === 'manhwa' ? 'Manhwa' : 'Manga'}
                   </span>
-                  {manga.downloaded && (
+                  {descargado[manga.id] && (
                     <span className="bg-emerald-800/90 text-white text-[9px] font-sans px-1.5 py-0.5 rounded-sm flex items-center gap-1">
                       <CheckCircle2 className="w-2.5 h-2.5" />
-                      Descargado
+                      {descargado[manga.id].caps} sin conexión
                     </span>
                   )}
                 </div>
@@ -254,7 +280,9 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   />
                 </div>
                 <span className="text-[10px] text-[#7a766c] mt-1 block">
-                  {manga.downloaded ? 'Disponible sin conexión' : 'En línea'}
+                  {descargado[manga.id]
+                    ? `${descargado[manga.id].caps} cap. sin conexión • ${mb(descargado[manga.id].bytes)}`
+                    : 'En línea'}
                 </span>
               </div>
             </div>

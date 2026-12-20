@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   X,
   Play,
@@ -11,11 +11,119 @@ import {
   Loader2,
   Calendar,
   User,
+  Download,
+  Check,
+  RotateCcw,
+  Trash2,
 } from 'lucide-react';
 import type { Manga, Chapter, ReadingMode } from '../types';
 import { loadChapters, saveChapters } from '../services/storage';
 import { fetchMangaDexChapters } from '../services/mangaDexApi';
-import { fetchOlympusSeriesDetails, fetchOlympusChapters } from '../services/olympusService';
+import {
+  fetchOlympusSeriesDetails,
+  fetchOlympusChapters,
+  fetchOlympusChapterPages,
+} from '../services/olympusService';
+import {
+  offlineAvailable,
+  listDownloadedChapters,
+  offlineStore,
+  requestPersistence,
+} from '../services/offlineStore';
+import { downloadChapter, type DownloadReason } from '../services/chapterDownloader';
+import { fetchImageBlob } from '../services/proxyImage';
+
+/** Cada motivo de fallo dice qué hacer. Un "error" a secas no ayuda a nadie. */
+const AVISOS: Record<DownloadReason, string> = {
+  vacio: 'Olympus no publica imágenes de este capítulo.',
+  cuota: 'No queda espacio en el dispositivo.',
+  host: 'El proxy no reconoce el servidor de imágenes. Hay que añadirlo a ALLOWED_IMG_HOSTS.',
+  red: 'No se pudo completar la descarga. Vuelve a intentarlo.',
+  cancelado: 'Descarga cancelada.',
+};
+
+type EstadoDescarga = {
+  estado: 'no' | 'bajando' | 'si' | 'incompleto';
+  pct: number;
+  aviso?: string;
+};
+
+const BotonDescarga: React.FC<{
+  estado: EstadoDescarga;
+  disponible: boolean;
+  titulo: string;
+  onDescargar: () => void;
+  onBorrar: () => void;
+}> = ({ estado, disponible, titulo, onDescargar, onBorrar }) => {
+  // Pulsar aquí no debe abrir el capítulo: el clic es de la fila entera.
+  const sinPropagar = (fn: () => void) => (e: React.MouseEvent) => {
+    e.stopPropagation();
+    fn();
+  };
+
+  const base =
+    'flex items-center justify-center w-7 h-7 rounded-lg transition-colors shrink-0';
+
+  if (!disponible) {
+    return (
+      <span
+        className={`${base} text-[#b3ad9e]`}
+        title="Este navegador no permite guardar capítulos para leer sin conexión"
+      >
+        <Download className="w-4 h-4" />
+      </span>
+    );
+  }
+
+  if (estado.estado === 'bajando') {
+    return (
+      <span
+        className={`${base} text-[#33312c] text-[9px] font-bold font-sans`}
+        aria-label={`Descargando ${titulo}, ${estado.pct} por ciento`}
+      >
+        {estado.pct > 0 ? `${estado.pct}%` : <Loader2 className="w-4 h-4 animate-spin" />}
+      </span>
+    );
+  }
+
+  if (estado.estado === 'si') {
+    return (
+      <button
+        onClick={sinPropagar(onBorrar)}
+        aria-label={`Borrar ${titulo} del dispositivo`}
+        title="Descargado. Pulsa para borrarlo del dispositivo"
+        className={`${base} text-[#2f6b3f] hover:bg-[#e0dacb] group`}
+      >
+        <Check className="w-4 h-4 group-hover:hidden" />
+        <Trash2 className="w-4 h-4 hidden group-hover:block" />
+      </button>
+    );
+  }
+
+  if (estado.estado === 'incompleto') {
+    return (
+      <button
+        onClick={sinPropagar(onDescargar)}
+        aria-label={`Reintentar la descarga de ${titulo}`}
+        title="Quedó incompleto. Pulsa para reintentarlo"
+        className={`${base} text-[#9a4b2f] hover:bg-[#e0dacb]`}
+      >
+        <RotateCcw className="w-4 h-4" />
+      </button>
+    );
+  }
+
+  return (
+    <button
+      onClick={sinPropagar(onDescargar)}
+      aria-label={`Descargar ${titulo} para leer sin conexión`}
+      title="Descargar para leer sin conexión"
+      className={`${base} text-[#635f56] hover:bg-[#e0dacb] hover:text-[#1a1918]`}
+    >
+      <Download className="w-4 h-4" />
+    </button>
+  );
+};
 
 interface MangaDetailModalProps {
   manga: Manga | null;
@@ -97,6 +205,151 @@ export const MangaDetailModal: React.FC<MangaDetailModalProps> = ({
       setLoading(false);
     }
   }, [manga]);
+
+  // -------------------------------------------------------------------------
+  // Descargas
+  // -------------------------------------------------------------------------
+  const [descargas, setDescargas] = useState<Record<string, EstadoDescarga>>({});
+  const [tanda, setTanda] = useState<{ hechos: number; total: number } | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const persistenciaPedida = useRef(false);
+  const puedeDescargar = offlineAvailable();
+
+  // Qué hay ya guardado de esta serie.
+  useEffect(() => {
+    if (!manga) return;
+    let vivo = true;
+
+    listDownloadedChapters().then((metas) => {
+      if (!vivo) return;
+      const mios: Record<string, EstadoDescarga> = {};
+      for (const m of metas) {
+        if (m.mangaId === manga.id) mios[m.chapterId] = { estado: 'si', pct: 100 };
+      }
+      setDescargas(mios);
+    });
+
+    return () => {
+      vivo = false;
+    };
+  }, [manga]);
+
+  // Cerrar la ficha cancela lo que esté bajando: nadie espera que siga por
+  // detrás, y dejarlo correr escribiría páginas de un capítulo que ya nadie
+  // va a terminar.
+  useEffect(() => {
+    if (!isOpen) abortRef.current?.abort();
+  }, [isOpen]);
+
+  useEffect(() => {
+    return () => abortRef.current?.abort();
+  }, []);
+
+  const marcar = (chapterId: string, estado: EstadoDescarga) =>
+    setDescargas((prev) => ({ ...prev, [chapterId]: estado }));
+
+  async function urlsDelCapitulo(ch: Chapter): Promise<string[]> {
+    if (ch.pages && ch.pages.length > 0) return ch.pages;
+    if (!displayManga) return [];
+    if (displayManga.source !== 'olympus' && !displayManga.id.startsWith('olympus-')) return [];
+    return await fetchOlympusChapterPages(
+      displayManga.id,
+      ch.chapterNumber,
+      displayManga.olympusSlug
+    );
+  }
+
+  async function descargarCapitulo(ch: Chapter): Promise<boolean> {
+    if (!displayManga || !puedeDescargar) return false;
+
+    if (!persistenciaPedida.current) {
+      persistenciaPedida.current = true;
+      await requestPersistence();
+    }
+
+    marcar(ch.id, { estado: 'bajando', pct: 0 });
+
+    const control = new AbortController();
+    abortRef.current = control;
+
+    try {
+      const pageUrls = await urlsDelCapitulo(ch);
+
+      const res = await downloadChapter({
+        manga: displayManga,
+        chapter: ch,
+        pageUrls,
+        fetchImage: fetchImageBlob,
+        signal: control.signal,
+        onProgress: (p) =>
+          marcar(ch.id, {
+            estado: 'bajando',
+            pct: p.total ? Math.round((p.done / p.total) * 100) : 0,
+          }),
+      });
+
+      if (res.ok) {
+        marcar(ch.id, { estado: 'si', pct: 100 });
+        return true;
+      }
+
+      marcar(ch.id, {
+        estado: res.reason === 'cancelado' ? 'no' : 'incompleto',
+        pct: 0,
+        aviso: AVISOS[res.reason || 'red'],
+      });
+      return false;
+    } catch (err) {
+      console.error(err);
+      marcar(ch.id, {
+        estado: 'incompleto',
+        pct: 0,
+        aviso:
+          err instanceof Error && err.message
+            ? `No se pudo descargar: ${err.message}`
+            : AVISOS.red,
+      });
+      return false;
+    }
+  }
+
+  async function borrarCapitulo(ch: Chapter) {
+    if (!window.confirm(`¿Borrar «${ch.title}» del dispositivo?`)) return;
+    await offlineStore.deleteChapter(ch.id);
+    marcar(ch.id, { estado: 'no', pct: 0 });
+  }
+
+  /**
+   * Los cinco siguientes, DE UNO EN UNO.
+   *
+   * No en paralelo: el límite del proxy es por minuto y por IP, y cinco
+   * capítulos a la vez son cientos de imágenes de golpe. Lo que se gana en
+   * velocidad se pierde en 429.
+   */
+  async function descargarSiguientes() {
+    if (!displayManga) return;
+
+    const desde = Math.max(
+      0,
+      chapters.findIndex((c) => c.id === displayManga.currentChapterId)
+    );
+    const pendientes = chapters
+      .slice(desde)
+      .filter((c) => descargas[c.id]?.estado !== 'si')
+      .slice(0, 5);
+
+    if (pendientes.length === 0) return;
+
+    setTanda({ hechos: 0, total: pendientes.length });
+
+    for (let i = 0; i < pendientes.length; i++) {
+      const seguir = await descargarCapitulo(pendientes[i]);
+      setTanda({ hechos: i + 1, total: pendientes.length });
+      if (!seguir && abortRef.current?.signal.aborted) break;
+    }
+
+    setTanda(null);
+  }
 
   if (!isOpen || !displayManga) return null;
 
@@ -280,9 +533,24 @@ export const MangaDetailModal: React.FC<MangaDetailModalProps> = ({
                 <Layers className="w-4 h-4" />
                 <span>Capítulos disponibles ({chapters.length})</span>
               </h4>
-              <span className="text-[11px] font-sans text-[#78746a]">
-                Idioma: Español [ES]
-              </span>
+              <div className="flex items-center space-x-2">
+                {puedeDescargar && chapters.length > 0 && (
+                  <button
+                    onClick={descargarSiguientes}
+                    disabled={tanda !== null}
+                    aria-label="Descargar los cinco capítulos siguientes para leer sin conexión"
+                    className="flex items-center space-x-1 px-2 py-1 rounded-lg bg-[#e0dacb] hover:bg-[#d6cfbd] disabled:opacity-60 text-[11px] font-sans font-semibold text-[#33312c] transition-colors"
+                  >
+                    <Download className="w-3 h-3" />
+                    <span>
+                      {tanda ? `Descargando ${tanda.hechos} de ${tanda.total}` : 'Los 5 siguientes'}
+                    </span>
+                  </button>
+                )}
+                <span className="text-[11px] font-sans text-[#78746a]">
+                  Idioma: Español [ES]
+                </span>
+              </div>
             </div>
 
             {loading ? (
@@ -317,12 +585,19 @@ export const MangaDetailModal: React.FC<MangaDetailModalProps> = ({
                             {ch.title}
                           </p>
                           <p className="font-sans text-[10px] text-[#78746a]">
-                            {ch.scanlationGroup || 'Fansub Español'}
+                            {descargas[ch.id]?.aviso || ch.scanlationGroup || 'Fansub Español'}
                           </p>
                         </div>
                       </div>
 
                       <div className="flex items-center space-x-3 text-xs font-sans text-[#635f56]">
+                        <BotonDescarga
+                          estado={descargas[ch.id] || { estado: 'no', pct: 0 }}
+                          disponible={puedeDescargar}
+                          titulo={ch.title}
+                          onDescargar={() => descargarCapitulo(ch)}
+                          onBorrar={() => borrarCapitulo(ch)}
+                        />
                         {ch.publishDate && (
                           <span className="flex items-center space-x-1 text-[11px]">
                             <Calendar className="w-3 h-3" />

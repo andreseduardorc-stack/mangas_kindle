@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Plane,
   RotateCw,
@@ -8,8 +8,20 @@ import {
   Sparkles,
   X,
   BookOpen,
+  HardDrive,
+  Trash2,
 } from 'lucide-react';
 import type { KindleSystemSettings, ReaderSettings } from '../types';
+import {
+  storageUsage,
+  listDownloadedChapters,
+  deleteAllChapters,
+} from '../services/offlineStore';
+
+const gb = (bytes: number) =>
+  bytes >= 1024 * 1024 * 1024
+    ? `${(bytes / 1024 / 1024 / 1024).toFixed(1)} GB`
+    : `${(bytes / 1024 / 1024).toFixed(0)} MB`;
 
 interface KindleQuickSettingsDrawerProps {
   isOpen: boolean;
@@ -28,6 +40,34 @@ export const KindleQuickSettingsDrawer: React.FC<KindleQuickSettingsDrawerProps>
   readerSettings,
   onUpdateReaderSettings,
 }) => {
+  const [espacio, setEspacio] = useState<{
+    usedBytes: number;
+    quotaBytes: number;
+    persisted: boolean;
+  } | null>(null);
+  const [capitulos, setCapitulos] = useState(0);
+
+  const refrescar = React.useCallback(() => {
+    storageUsage().then(setEspacio);
+    listDownloadedChapters().then((m) => setCapitulos(m.length));
+  }, []);
+
+  useEffect(() => {
+    if (isOpen) refrescar();
+  }, [isOpen, refrescar]);
+
+  async function liberar() {
+    if (
+      !window.confirm(
+        `Se borrarán los ${capitulos} capítulos descargados. Volverán a necesitar conexión para leerse. ¿Seguir?`
+      )
+    ) {
+      return;
+    }
+    await deleteAllChapters();
+    refrescar();
+  }
+
   if (!isOpen) return null;
 
   return (
@@ -180,10 +220,39 @@ export const KindleQuickSettingsDrawer: React.FC<KindleQuickSettingsDrawerProps>
           </div>
         </div>
 
+        {/* Lo descargado para leer sin conexión */}
+        <div className="mt-5 pt-3 border-t border-[#e2ddd0] flex items-center justify-between gap-3">
+          <div className="text-[11px] font-sans text-[#4a4740]">
+            <div className="flex items-center gap-1.5 font-medium">
+              <HardDrive className="w-3.5 h-3.5 text-[#2c2b29]" />
+              <span>Lectura sin conexión</span>
+            </div>
+            <span className="text-[#78746a]">
+              {espacio === null
+                ? 'Calculando…'
+                : `${capitulos} capítulo${capitulos === 1 ? '' : 's'} • ${gb(espacio.usedBytes)} usados${
+                    espacio.quotaBytes ? ` de ${gb(espacio.quotaBytes)}` : ''
+                  }`}
+              {espacio && !espacio.persisted && capitulos > 0 && (
+                <> • el navegador puede borrarlo si se queda sin espacio</>
+              )}
+            </span>
+          </div>
+
+          <button
+            onClick={liberar}
+            disabled={capitulos === 0}
+            className="shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#d8d2be] bg-[#eeebd9] hover:bg-[#e4dfcd] disabled:opacity-50 disabled:hover:bg-[#eeebd9] text-[11px] font-sans font-semibold text-[#2c2b29] transition-colors"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            Liberar espacio
+          </button>
+        </div>
+
         {/* Footer info bar */}
-        <div className="mt-5 pt-3 border-t border-[#e2ddd0] flex items-center justify-between text-[11px] font-sans text-[#78746a]">
+        <div className="mt-3 pt-3 border-t border-[#e2ddd0] flex items-center justify-between text-[11px] font-sans text-[#78746a]">
           <span>{systemSettings.deviceSyncTime}</span>
-          <span>Batería: {systemSettings.battery}% • Memoria: 8.2 GB libres</span>
+          <span>Batería: {systemSettings.battery}%</span>
         </div>
       </div>
     </div>
