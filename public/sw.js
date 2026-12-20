@@ -14,6 +14,26 @@
 const CACHE = 'mangas-v2-shell-v2'; // v2: la v1 llegó a guardar respuestas de la API
 
 /**
+ * IGNORAR `Vary` AL BUSCAR EN LA CACHÉ. No es un atajo: sin esto, la web no
+ * abre sin conexión aunque todo esté guardado.
+ *
+ * Vite marca el JS y el CSS compilados con `crossorigin`, así que el navegador
+ * los pide en modo CORS y les pone cabecera `Origin`. El servidor contesta con
+ * `Vary: Origin`. Pero aquí las guardamos nosotros, con peticiones creadas
+ * dentro del Service Worker, que no llevan `Origin`. Al comparar, `Vary` las
+ * declara distintas, la caché dice que no tiene nada, se va a la red, y sin
+ * red eso es un error.
+ *
+ * Lo desesperante del síntoma es que la caché SÍ tiene el archivo y
+ * `cache.match()` lo encuentra si preguntas a mano: solo falla cuando pregunta
+ * el navegador, que es el único que manda `Origin`.
+ *
+ * Son archivos estáticos del mismo origen y con huella en el nombre: la
+ * respuesta no depende de quién pregunte, así que `Vary` aquí no aporta nada.
+ */
+const OPCIONES = { ignoreVary: true };
+
+/**
  * Lo que NO pasa por aquí, pase lo que pase.
  *
  * El catálogo de Olympus va por /olympus-api, y en `npm run dev` y
@@ -100,9 +120,9 @@ self.addEventListener('fetch', (event) => {
         } catch {
           const cache = await caches.open(CACHE);
           return (
-            (await cache.match(req)) ||
-            (await cache.match('index.html')) ||
-            (await cache.match('./')) ||
+            (await cache.match(req, OPCIONES)) ||
+            (await cache.match('index.html', OPCIONES)) ||
+            (await cache.match('./', OPCIONES)) ||
             Response.error()
           );
         }
@@ -116,7 +136,7 @@ self.addEventListener('fetch', (event) => {
   event.respondWith(
     (async () => {
       const cache = await caches.open(CACHE);
-      const guardado = await cache.match(req);
+      const guardado = await cache.match(req, OPCIONES);
 
       const red = fetch(req)
         .then((res) => {

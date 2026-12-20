@@ -14,24 +14,22 @@
     <script type="module" src="./src/main.tsx"></script>
 
     <!--
-      Esto era una PWA instalable y ya no lo es. Quien la instalase en su
-      momento tiene un Service Worker registrado que seguiría sirviendo la
-      versión vieja desde caché para siempre, así que aquí se desregistra y se
-      borra lo que dejó. Se puede quitar cuando nadie arrastre ya la instalación.
+      AQUÍ HABÍA UN LIMPIADOR DE SERVICE WORKERS, Y SE QUITÓ A PROPÓSITO.
+
+      Lo puso la retirada de la PWA el 2026-11-14: desregistraba todo Service
+      Worker y borraba todas las cachés en cada carga, para que a quien tuviera
+      la app instalada no le sirvieran la versión vieja para siempre.
+
+      Desde que la app registra su PROPIO Service Worker (ver src/main.tsx y
+      public/sw.js, que es lo que permite abrir la web sin conexión), ese
+      limpiador se volvió su peor enemigo: lo borraba en cada visita. Y sin red
+      era fatal, porque el registro se rehace descargando sw.js, cosa que sin
+      red no se puede. Resultado: la recarga sin conexión se quedaba sin
+      Service Worker y sin cachés, justo cuando más falta hacían.
+
+      Ya no hace falta para lo suyo: el Service Worker nuevo entra con
+      skipWaiting() y clients.claim(), así que SUSTITUYE al que hubiera en el
+      mismo ámbito, y su activate borra toda caché que no sea la suya.
     -->
-    <script>
-      if ('serviceWorker' in navigator) {
-        navigator.serviceWorker
-          .getRegistrations()
-          .then((regs) => Promise.all(regs.map((r) => r.unregister())))
-          .catch(() => {});
-      }
-      if (window.caches && caches.keys) {
-        caches
-          .keys()
-          .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
-          .catch(() => {});
-      }
-    </script>
   </body>
 </html>
