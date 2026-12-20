@@ -180,6 +180,10 @@ src/
 worker/
   olympus-proxy.js  proxy para despliegues estáticos
   wrangler.toml     su configuración: orígenes permitidos y límite por IP
+tests/
+  proxy-imagen.test.mjs   la lista blanca de hosts del worker
+  descargador.test.ts     la cola, los reintentos y el todo o nada
+  resolver-ts.mjs         utillaje: imports sin extensión para Node
 ```
 
 ---
@@ -191,7 +195,27 @@ npm run dev       # servidor de desarrollo, con el proxy montado
 npm run build     # comprueba tipos y compila a dist/
 npm run preview   # sirve dist/, también con el proxy
 npm run lint      # oxlint
+npm test          # 18 comprobaciones; imprime OK/FALLA
 ```
+
+### Qué cubren las pruebas y qué no
+
+`npm test` no instala nada: usa el runner que ya trae Node 24, que además ejecuta TypeScript
+quitándole los tipos. Son dos archivos, y los dos prueban lo que de verdad duele si se rompe:
+
+- `tests/proxy-imagen.test.mjs` — la **lista blanca de hosts** del worker. Es lo único que separa
+  «un proxy para las imágenes de Olympus» de «un proxy abierto a internet entero». Incluye el caso
+  que obliga a comparar por segmentos: `evilimg.imolbl1.site` *acaba* en `img.imolbl1.site` sin ser
+  suyo, y con un `endsWith` pelado se colaría.
+- `tests/descargador.test.ts` — la cola, los reintentos y **la regla del todo o nada**: capítulo
+  incompleto, cuota llena, 429, host desconocido, cancelación y capítulo vacío.
+
+`tests/resolver-ts.mjs` solo existe para que Node encuentre los imports sin extensión que Vite y
+TypeScript sí resuelven. No es parte de la app.
+
+**Lo que las pruebas NO cubren, y hay que mirar en el navegador:** que IndexedDB guarde y devuelva
+de verdad, que el lector pinte desde `blob:`, y —la que importa— que la página **abra sin red**
+(`npm run preview`, descargar un capítulo, DevTools → Network → *Offline*, recargar).
 
 ---
 

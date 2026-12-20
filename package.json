@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
+    "test": "node --import ./tests/resolver-ts.mjs --test \"tests/*.test.*\"",
     "preview": "vite preview"
   },
   "dependencies": {
