@@ -137,8 +137,18 @@ export const KindleReader: React.FC<KindleReaderProps> = ({
   onSelectChapter,
 }) => {
   const [currentPage, setCurrentPage] = useState<number>(initialPage);
-  const [pages, setPages] = useState<string[]>(chapter.pages || []);
-  const [loadingPages, setLoadingPages] = useState<boolean>(false);
+  // Se arranca VACÍO y cargando, aunque el capítulo traiga sus páginas.
+  //
+  // Sembrarlo con `chapter.pages` —las URLs del CDN— pintaba esas imágenes
+  // durante un instante, antes de que el efecto comprobara si el capítulo
+  // está descargado y las cambiara por las guardadas. Sin conexión eso son 45
+  // peticiones condenadas y un parpadeo de imágenes rotas en la cara de quien
+  // precisamente se había traído el capítulo para no depender de la red.
+  //
+  // Saber de dónde se lee es asíncrono, así que lo honesto es decir "cargando"
+  // hasta saberlo, y no enseñar algo que puede ser lo contrario de lo que toca.
+  const [pages, setPages] = useState<string[]>([]);
+  const [loadingPages, setLoadingPages] = useState<boolean>(true);
   const [pagesError, setPagesError] = useState<string | null>(null);
   const [showOverlays, setShowOverlays] = useState<boolean>(false);
   const [showAaMenu, setShowAaMenu] = useState<boolean>(false);
@@ -196,6 +206,10 @@ export const KindleReader: React.FC<KindleReaderProps> = ({
 
     setPagesError(null);
     setFromOffline(false);
+    // Lo mismo al cambiar de capítulo: ni las páginas del anterior ni las
+    // URLs del CDN del nuevo, hasta saber de dónde toca leer.
+    setPages([]);
+    setLoadingPages(true);
 
     // Lo descargado manda sobre todo lo demás: si está aquí, es que alguien lo
     // pidió a propósito para leerlo sin red, y puede que ahora mismo no la
