@@ -12,20 +12,15 @@
  */
 
 /**
- * SÚBELE EL NÚMERO EN CADA DESPLIEGUE QUE CAMBIE EL JS O EL CSS.
+ * NO HACE FALTA SUBIRLE EL NÚMERO EN CADA DESPLIEGUE. De eso se encarga
+ * `tirarLasVersionesViejas()`, más abajo.
  *
- * Este archivo precarga la app al INSTALARSE, y solo se reinstala cuando sus
- * propios bytes cambian. Si un despliegue cambia el bundle pero no toca este
- * archivo, no hay reinstalación: el bundle nuevo entra en la caché por uso
- * normal y **el viejo se queda dentro para siempre**, un bundle de más por
- * cada despliegue. Medido el 2026-12-20: dos bundles conviviendo tras el
- * segundo despliegue.
- *
- * Cambiar el nombre basta porque `activate` borra toda caché que no sea la
- * suya: la vieja se tira entera y la nueva se precarga limpia.
+ * Súbelo solo si cambia la FORMA de lo guardado y quieres empezar de cero:
+ * `activate` borra toda caché que no se llame como esta.
  *
  * Historial: v1 llegó a guardar respuestas de la API; v2 arregló eso y el
- * `Vary`; v3 limpia los bundles acumulados.
+ * `Vary`; v3 nació para barrer los bundles acumulados, cosa que desde el
+ * 2026-12-21 se hace sola.
  */
 const CACHE = 'mangas-v2-shell-v3';
 
@@ -82,15 +77,78 @@ async function guardarLaApp() {
   await cache.put('./index.html', res.clone());
 
   const html = await res.text();
-  const rutas = new Set();
-  for (const m of html.matchAll(/(?:src|href)="([^"]+)"/g)) {
-    const ruta = m[1];
-    if (!ruta.startsWith('http') && !ruta.startsWith('data:')) rutas.add(ruta);
-  }
+  const rutas = loQueUsaLaPagina(html, self.registration.scope);
 
   await Promise.all(
-    [...rutas].map((r) => cache.add(new Request(r, { cache: 'reload' })).catch(() => {}))
+    [...rutas].map((u) => cache.add(new Request(u, { cache: 'reload' })).catch(() => {}))
   );
+
+  await tirarLasVersionesViejas(cache, rutas);
+}
+
+/** Las URLs absolutas del mismo origen a las que apunta un index.html. */
+function loQueUsaLaPagina(html, base) {
+  const urls = new Set();
+  for (const m of html.matchAll(/(?:src|href)="([^"]+)"/g)) {
+    const ruta = m[1];
+    if (ruta.startsWith('http') || ruta.startsWith('data:')) continue;
+    try {
+      urls.add(new URL(ruta, base).href);
+    } catch {
+      // Una ruta que no se puede resolver no se guarda, y ya está.
+    }
+  }
+  return urls;
+}
+
+/**
+ * La «familia» de un archivo con huella: todo menos la huella.
+ *
+ *   /assets/index-D36kogxY.js  ->  /assets/index.js
+ *   /assets/index-DQwCq1Qk.js  ->  /assets/index.js   (la misma)
+ */
+function familia(url) {
+  const { origin, pathname } = new URL(url);
+  const punto = pathname.lastIndexOf('.');
+  const ext = punto < 0 ? '' : pathname.slice(punto);
+  const cuerpo = punto < 0 ? pathname : pathname.slice(0, punto);
+  const guion = cuerpo.lastIndexOf('-');
+  return origin + (guion < 0 ? cuerpo : cuerpo.slice(0, guion)) + ext;
+}
+
+/**
+ * TIRAR LOS BUNDLES VIEJOS, SIN QUE NADIE TENGA QUE ACORDARSE.
+ *
+ * El problema: este archivo precarga la app al instalarse, y solo se reinstala
+ * cuando sus propios bytes cambian. Un despliegue que cambie el bundle pero no
+ * toque este archivo no provoca reinstalación, así que el bundle nuevo entra
+ * por uso normal y el viejo se queda dentro para siempre. Medido en producción
+ * el 2026-12-20: dos bundles conviviendo tras el segundo despliegue. La salida
+ * manual era subirle el número al nombre del caché en cada despliegue, y eso
+ * depende de acordarse, que es la clase de arreglo que falla sin avisar.
+ *
+ * Esto corre en cada visita CON red, al traer el index.html, y borra solo lo
+ * que es una versión superada de algo que la página usa AHORA: misma familia,
+ * huella distinta.
+ *
+ * Por qué por familia y no «borra lo que no esté en el index.html»: hay
+ * archivos que la página carga sola, más tarde (el volcado de páginas va en un
+ * import diferido), y esos no aparecen ahí. Borrarlos cada vez los condenaría
+ * a volver a descargarse sin motivo.
+ */
+async function tirarLasVersionesViejas(cache, vigentes) {
+  if (vigentes.size === 0) return;
+
+  const familiasVivas = new Set([...vigentes].map(familia));
+
+  for (const req of await cache.keys()) {
+    if (vigentes.has(req.url)) continue;
+    try {
+      if (familiasVivas.has(familia(req.url))) await cache.delete(req);
+    } catch {
+      // Una entrada cuya URL no se puede analizar se queda donde está.
+    }
+  }
 }
 
 self.addEventListener('install', (event) => {
@@ -131,7 +189,18 @@ self.addEventListener('fetch', (event) => {
         try {
           const res = await fetch(req);
           const cache = await caches.open(CACHE);
-          cache.put(req, res.clone());
+          await cache.put(req, res.clone());
+
+          // Aquí es donde la limpieza deja de depender de acordarse: esto
+          // corre en cada visita con red, haya habido reinstalación o no.
+          event.waitUntil(
+            res
+              .clone()
+              .text()
+              .then((html) => tirarLasVersionesViejas(cache, loQueUsaLaPagina(html, req.url)))
+              .catch(() => {})
+          );
+
           return res;
         } catch {
           const cache = await caches.open(CACHE);
