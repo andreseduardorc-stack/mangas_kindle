@@ -11,7 +11,23 @@
  * descarga capítulos sin red.
  */
 
-const CACHE = 'mangas-v2-shell-v2'; // v2: la v1 llegó a guardar respuestas de la API
+/**
+ * SÚBELE EL NÚMERO EN CADA DESPLIEGUE QUE CAMBIE EL JS O EL CSS.
+ *
+ * Este archivo precarga la app al INSTALARSE, y solo se reinstala cuando sus
+ * propios bytes cambian. Si un despliegue cambia el bundle pero no toca este
+ * archivo, no hay reinstalación: el bundle nuevo entra en la caché por uso
+ * normal y **el viejo se queda dentro para siempre**, un bundle de más por
+ * cada despliegue. Medido el 2026-12-20: dos bundles conviviendo tras el
+ * segundo despliegue.
+ *
+ * Cambiar el nombre basta porque `activate` borra toda caché que no sea la
+ * suya: la vieja se tira entera y la nueva se precarga limpia.
+ *
+ * Historial: v1 llegó a guardar respuestas de la API; v2 arregló eso y el
+ * `Vary`; v3 limpia los bundles acumulados.
+ */
+const CACHE = 'mangas-v2-shell-v3';
 
 /**
  * IGNORAR `Vary` AL BUSCAR EN LA CACHÉ. No es un atajo: sin esto, la web no
