@@ -1,6 +1,7 @@
 import { OLYMPUS_CHAPTERS } from '../data/olympusMangaData';
 import allSeriesData from '../data/olympusAllSeries.json';
 import rawSeriesChapters from '../data/olympusSeriesChapters.json';
+import { componerUrlDeImagen } from './urlImagen';
 import type { Manga, Chapter } from '../types';
 
 // ---------------------------------------------------------------------------
@@ -166,26 +167,24 @@ function writeLocal(key: string, value: string): void {
 //
 // El arreglo no es reescribir el volcado, que volvería a caducar en la próxima
 // mudanza. Es quedarse con la ruta, que no cambia, y ponerle delante el host que
-// Olympus use hoy. Ese host se aprende solo: cada refresco del catálogo en vivo
-// trae portadas con la URL buena.
+// Olympus use hoy. Ese host se aprende solo: la primera página de capítulo que
+// llegue en vivo (`rememberCdn` en `fetchOlympusChapterPages`) trae la URL
+// buena, porque es el único sitio donde Olympus sigue mandando un host
+// absoluto — las portadas del catálogo ya vienen como ruta relativa.
 // ---------------------------------------------------------------------------
 
 /** El último host conocido. Solo manda hasta que el catálogo diga otro. */
 const CDN_FALLBACK = 'https://img.imolbl1.site';
 const CDN_CACHE_KEY = 'olympus.cdn.v1';
 
-let cdnOrigin: string | null = null;
-
 /**
- * Cambia el host de una URL de Olympus y deja la ruta intacta.
- *
- * Lo que no cuelga de `/comics/` se devuelve tal cual: puede ser un data URI o
- * una imagen que no es suya, y ahí no hay nada que reescribir.
+ * El sitio que sirve las portadas cuando Olympus manda una ruta relativa
+ * (`/img/<ancho>/<hash>.webp`), en vez de la URL absoluta de antes. No muda
+ * con el CDN de las páginas: es el propio dominio de Olympus.
  */
-export function swapCdnHost(url: string, cdn: string): string {
-  const i = url.indexOf('/comics/');
-  return i < 0 ? url : cdn + url.slice(i);
-}
+const OLYMPUS_SITE = 'https://olympusxyz.com';
+
+let cdnOrigin: string | null = null;
 
 /** El host del CDN que Olympus usa ahora mismo. */
 export function currentCdn(): string {
@@ -193,9 +192,15 @@ export function currentCdn(): string {
   return cdnOrigin;
 }
 
-/** `swapCdnHost` con el host vigente, que es como se usa casi siempre. */
-export function withCurrentCdn(url: string): string {
-  return swapCdnHost(url, currentCdn());
+/**
+ * Recompone la URL de una imagen de Olympus con el host vigente: el CDN para
+ * lo que cuelga de `/comics/`, el sitio de Olympus para una ruta relativa. Lo
+ * que no es ninguna de las dos cosas —un data URI, una imagen ajena— se
+ * devuelve tal cual. La lógica vive en `componerUrlDeImagen`, que es pura y
+ * tiene las pruebas; esto solo le pasa el host que toca ahora mismo.
+ */
+export function withCurrentCdn(url: string, ancho?: number): string {
+  return componerUrlDeImagen(url, currentCdn(), OLYMPUS_SITE, ancho);
 }
 
 /**
@@ -370,7 +375,7 @@ export function mapOlympusItemToManga(item: RawOlympusSeriesItem): Manga {
     altTitle: 'Olympus Scanlation',
     author: 'Olympus Scans',
     artist: 'Olympus',
-    coverUrl: item.cover ? withCurrentCdn(item.cover) : PLACEHOLDER_COVER,
+    coverUrl: item.cover ? withCurrentCdn(item.cover, 360) : PLACEHOLDER_COVER,
     description: 'Serie de Olympus Scanlation en español. Abre la ficha para ver la sinopsis real y los capítulos.',
     status: 'ongoing',
     type: isManhwa ? 'manhwa' : 'manga',
@@ -443,7 +448,7 @@ export async function fetchOlympusSeriesDetails(slug: string): Promise<Partial<M
       description: d.summary?.trim() || 'Olympus no publica sinopsis para esta serie.',
       status: STATUS_MAP[(d.status?.name || '').trim().toLowerCase()] || 'ongoing',
       chaptersCount: d.chapter_count ?? undefined,
-      coverUrl: d.cover || undefined,
+      coverUrl: d.cover ? withCurrentCdn(d.cover, 480) : undefined,
       genres: genres.length > 0 ? genres : undefined,
     };
   } catch {
@@ -454,7 +459,7 @@ export async function fetchOlympusSeriesDetails(slug: string): Promise<Partial<M
       description: `Serie de Olympus Scanlation: ${series.name.trim()}. No se pudo conectar con Olympus para traer la sinopsis.`,
       status: 'ongoing',
       chaptersCount: chInfo ? chInfo.total || chInfo.chapters.length : undefined,
-      coverUrl: series.cover || undefined,
+      coverUrl: series.cover ? withCurrentCdn(series.cover, 480) : undefined,
     };
   }
 }
@@ -491,7 +496,7 @@ function knownPages(seriesId: string | null, bundleSlug: string, chapterNumber: 
 
   for (const key of candidates) {
     const hit = preloadedPagesData?.[key];
-    if (hit && hit.length > 0) return hit.map(withCurrentCdn);
+    if (hit && hit.length > 0) return hit.map((u) => withCurrentCdn(u));
   }
 
   if (seriesId) {
@@ -500,7 +505,7 @@ function knownPages(seriesId: string | null, bundleSlug: string, chapterNumber: 
       try {
         const parsed = JSON.parse(cached);
         if (Array.isArray(parsed) && parsed.length > 0) {
-          return (parsed as string[]).map(withCurrentCdn);
+          return (parsed as string[]).map((u) => withCurrentCdn(u));
         }
       } catch {
         // caché corrupta: se ignora
@@ -647,7 +652,7 @@ export async function fetchOlympusChapterPages(
   const curated = OLYMPUS_CHAPTERS[mangaId]?.find(
     (c) => String(c.chapterNumber) === String(chapterNumber) || String(c.chapterNumber) === clean
   );
-  if (curated?.pages?.length) return curated.pages.map(withCurrentCdn);
+  if (curated?.pages?.length) return curated.pages.map((u) => withCurrentCdn(u));
 
   // 2. En vivo, a través del proxy. El slug se resuelve ahora, no antes: hace
   //    falta el catálogo fresco porque Olympus los rota.
@@ -668,6 +673,11 @@ export async function fetchOlympusChapterPages(
   }
 
   const pages = extractPagesFromChapterHtml(await res.text());
+
+  // Las páginas del capítulo son el único sitio que vuelve a traer un host
+  // absoluto: si Olympus mudó el CDN desde el último catálogo, es aquí donde
+  // se nota primero.
+  if (pages.length > 0) rememberCdn(pages[0]);
 
   if (pages.length > 0 && seriesId) {
     writeLocal(`${PAGES_CACHE_PREFIX}${seriesId}.${clean}`, JSON.stringify(pages));

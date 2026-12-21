@@ -42,7 +42,7 @@ function conPortadaVigente(m: Manga): Manga {
 }
 
 function conPaginasVigentes(c: Chapter): Chapter {
-  return c.pages?.length ? { ...c, pages: c.pages.map(withCurrentCdn) } : c;
+  return c.pages?.length ? { ...c, pages: c.pages.map((u) => withCurrentCdn(u)) } : c;
 }
 
 export function loadLibrary(): Manga[] {
