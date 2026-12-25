@@ -1,4 +1,5 @@
 import type { DownloadedChapterMeta } from './offlineStore';
+import { esHuerfano } from './duenos';
 
 // ---------------------------------------------------------------------------
 // Cuánto espacio es de verdad de un perfil.
@@ -58,4 +59,22 @@ export function desglosarEspacioPorPerfil(
   }
 
   return { exclusivoBytes, compartidoBytes };
+}
+
+/**
+ * Lo que no aparece en ninguna columna de ningún perfil, pero sí ocupa
+ * espacio en el aparato: capítulos sin ningún dueño vivo (ver `esHuerfano`
+ * en `duenos.ts`). Sin esto, el panel de administración enseña ceros en
+ * todos los perfiles y un total de cientos de MB, sin más salida que
+ * «Vaciar todas las descargas» (residuo 2).
+ */
+export function bytesSinDueno(
+  metas: readonly DownloadedChapterMeta[],
+  perfilesVivos: ReadonlySet<string>
+): number {
+  let bytes = 0;
+  for (const meta of metas) {
+    if (esHuerfano(meta, perfilesVivos)) bytes += meta.bytes;
+  }
+  return bytes;
 }

@@ -29,6 +29,7 @@ import {
   offlineAvailable,
   listDownloadedChapters,
   chapterExists,
+  listarIdsDescargados,
   reclamarCapitulo,
   offlineStore,
   requestPersistence,
@@ -277,11 +278,17 @@ export const MangaDetailModal: React.FC<MangaDetailModalProps> = ({
 
   // Tres estados, no dos. `listDownloadedChapters(perfil)` ya filtra por
   // dueño y dice lo que es MÍO. Lo que no es mío puede, aun así, tener bytes
-  // en el aparato —de otro perfil—: `chapterExists` no filtra por dueño a
-  // propósito (ver offlineStore.ts), que es justo lo que hace falta para
-  // distinguir "ajeno" de "no descargado todavía" sin enseñar qué bajó
+  // en el aparato —de otro perfil—: `listarIdsDescargados` no filtra por
+  // dueño a propósito (ver offlineStore.ts), que es justo lo que hace falta
+  // para distinguir "ajeno" de "no descargado todavía" sin enseñar qué bajó
   // nadie más. `estadosPorCapitulo` (puro, con prueba propia) es quien
   // decide cuál gana si un capítulo apareciera en los dos conjuntos.
+  //
+  // Residuo 1: antes, esto comprobaba capítulo por capítulo con
+  // `chapterExists` —una transacción de solo lectura POR CAPÍTULO, mil
+  // transacciones con mil capítulos—. `listarIdsDescargados` resuelve con
+  // una única consulta, y el cruce contra los capítulos de esta ficha se
+  // hace en memoria.
   useEffect(() => {
     if (!manga) return;
     let vivo = true;
@@ -293,16 +300,13 @@ export const MangaDetailModal: React.FC<MangaDetailModalProps> = ({
     const perfil = currentProfile()?.id;
     if (!perfil) return;
 
-    listDownloadedChapters(perfil).then(async (metas) => {
+    Promise.all([listDownloadedChapters(perfil), listarIdsDescargados()]).then(([metas, todosLosIds]) => {
       if (!vivo) return;
 
       const propios = new Set(metas.filter((m) => m.mangaId === manga.id).map((m) => m.chapterId));
-
-      const porComprobar = chapters.filter((ch) => !propios.has(ch.id));
-      const existe = await Promise.all(porComprobar.map((ch) => chapterExists(ch.id)));
-      if (!vivo) return;
-
-      const ajenos = new Set(porComprobar.filter((_, i) => existe[i]).map((ch) => ch.id));
+      const ajenos = new Set(
+        chapters.filter((ch) => !propios.has(ch.id) && todosLosIds.has(ch.id)).map((ch) => ch.id)
+      );
 
       const estados = estadosPorCapitulo(chapters.map((ch) => ch.id), propios, ajenos);
       const descargasNuevas: Record<string, EstadoDescarga> = {};
@@ -459,7 +463,23 @@ export const MangaDetailModal: React.FC<MangaDetailModalProps> = ({
     );
     // Ni "si" ni "ajeno" entran aquí: los dos ya tienen bytes en el
     // aparato, y esto es solo para lo que de verdad hay que bajar de la red.
-    const pendientes = pendientesDeDescargaReal(chapters, (id) => descargas[id]?.estado, desde, 5);
+    //
+    // Residuo 5: tampoco "desconocido". `descargas[id]` no lleva entrada
+    // propia hasta que el efecto de arriba termina de resolver —sea porque
+    // genuinamente no hay nada de ese capítulo en ningún lado ('no'), sea
+    // porque el cálculo aún está en vuelo ('desconocido')—, y `descargas[id]
+    // ?.estado` por sí solo no distingue esos dos casos: el mismo
+    // `undefined` para los dos. `calculandoDescargas` sí lo sabe —es la
+    // misma bandera que usa `BotonDescarga` para mostrar el spinner en vez
+    // del botón—, así que aquí se deriva igual: sin ella, la descarga
+    // masiva podía encolar un capítulo cuyo estado real todavía no se
+    // conocía y bajarlo de nuevo por red aunque ya estuviera en el disco.
+    const pendientes = pendientesDeDescargaReal(
+      chapters,
+      (id) => descargas[id]?.estado ?? (calculandoDescargas ? 'desconocido' : 'no'),
+      desde,
+      5
+    );
 
     if (pendientes.length === 0) return;
 

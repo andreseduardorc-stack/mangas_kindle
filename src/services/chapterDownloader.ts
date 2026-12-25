@@ -80,7 +80,35 @@ export async function downloadChapter(args: {
   let done = 0;
   let motivoFatal: DownloadReason | undefined;
 
+  // Residuo 3: qué índices escribió DE VERDAD este intento (`savePage` ya
+  // se llamó para ellos). Si el capítulo sobrevive a un fallo por tener
+  // otro dueño, son los únicos candidatos a "basura de este intento" — los
+  // que además caigan DENTRO del `pagesCount` que ese dueño necesita no se
+  // tocan, aunque este intento también los haya escrito.
+  const escritas = new Set<number>();
+
   const avisar = () => onProgress?.({ done, total, failed: failed.length });
+
+  /**
+   * Limpia tras un fallo. `deleteChapter` ya decide bien qué NO tocar —las
+   * páginas de otro dueño—; lo que añade esto es no dejar, además, las
+   * páginas que escribió ESTE intento por encima de lo que ese dueño
+   * necesita (ver el comentario de `escritas`).
+   */
+  const limpiarTrasFallar = async (): Promise<void> => {
+    try {
+      const pagesCountSuperviviente = await store.deleteChapter(chapter.id, perfil);
+      if (pagesCountSuperviviente === null) return; // nadie sobrevivió: ya no queda nada más que limpiar
+
+      const sobrantes = [...escritas].filter((i) => i >= pagesCountSuperviviente);
+      if (sobrantes.length > 0) {
+        await store.deletePaginasSueltas(chapter.id, sobrantes);
+      }
+    } catch {
+      // Mismo criterio que el `.catch(() => {})` que esto reemplaza: si ni
+      // siquiera limpiar se puede, no hay más remedio que dejarlo.
+    }
+  };
 
   /** Una página, con sus reintentos. Devuelve false si se rinde. */
   const bajarPagina = async (url: string, index: number): Promise<boolean> => {
@@ -90,6 +118,7 @@ export async function downloadChapter(args: {
       try {
         const blob = await fetchImage(url, control.signal);
         await store.savePage(chapter.id, index, blob);
+        escritas.add(index);
         bytes += blob.size;
         return true;
       } catch (err) {
@@ -145,17 +174,17 @@ export async function downloadChapter(args: {
     // hacen es ocupar sitio invisible. Medido: un capítulo que falla en la
     // última página dejaba 0,4 MB de basura que no aparecía en ninguna cuenta.
     if (control.signal.aborted && !motivoFatal) {
-      await store.deleteChapter(chapter.id, perfil).catch(() => {});
+      await limpiarTrasFallar();
       return { ok: false, failed, bytes, reason: 'cancelado' };
     }
 
     if (motivoFatal) {
-      await store.deleteChapter(chapter.id, perfil).catch(() => {});
+      await limpiarTrasFallar();
       return { ok: false, failed: failed.sort((a, b) => a - b), bytes, reason: motivoFatal };
     }
 
     if (failed.length > 0) {
-      await store.deleteChapter(chapter.id, perfil).catch(() => {});
+      await limpiarTrasFallar();
       return { ok: false, failed: failed.sort((a, b) => a - b), bytes, reason: 'red' };
     }
 

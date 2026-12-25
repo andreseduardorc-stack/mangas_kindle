@@ -10,7 +10,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { downloadChapter } from '../src/services/chapterDownloader.ts';
+import { downloadChapter, CONCURRENCIA } from '../src/services/chapterDownloader.ts';
 import type { DownloadedChapterMeta, OfflineStore } from '../src/services/offlineStore.ts';
 
 const manga = { id: 'serie-1' } as never;
@@ -22,12 +22,21 @@ const paginas = (n: number) =>
 /** Quién descarga en estas pruebas. Que llegue hasta el almacén es justo lo que se comprueba. */
 const PERFIL = 'ana';
 
-/** Un almacén de mentira que apunta todo lo que le piden. */
-function almacenFalso() {
+/**
+ * Un almacén de mentira que apunta todo lo que le piden.
+ *
+ * `pagesCountSuperviviente` simula lo que `deleteChapter` devuelve de
+ * verdad (residuo 3): `null` —el valor por defecto— es "nadie sobrevive,
+ * ya se borró todo"; un número simula que otro perfil conserva el
+ * capítulo con ESE `pagesCount` vigente, y entonces `downloadChapter`
+ * tiene que decidir qué páginas sueltas de ESTE intento son basura.
+ */
+function almacenFalso(pagesCountSuperviviente: number | null = null) {
   const guardadas: number[] = [];
   const commits: DownloadedChapterMeta[] = [];
   const perfilesCommit: string[] = [];
   const perfilesBorrado: string[] = [];
+  const sueltasBorradas: { chapterId: string; indices: number[] }[] = [];
   let borrados = 0;
 
   const store: OfflineStore = {
@@ -41,6 +50,10 @@ function almacenFalso() {
     async deleteChapter(_id, perfil) {
       borrados++;
       perfilesBorrado.push(perfil);
+      return pagesCountSuperviviente;
+    },
+    async deletePaginasSueltas(chapterId, indices) {
+      sueltasBorradas.push({ chapterId, indices: [...indices] });
     },
   };
 
@@ -50,6 +63,7 @@ function almacenFalso() {
     commits,
     perfilesCommit,
     perfilesBorrado,
+    sueltasBorradas,
     get borrados() {
       return borrados;
     },
@@ -243,6 +257,86 @@ test('cancelar a mitad: motivo «cancelado», sin commit y sin basura', async ()
   assert.equal(a.commits.length, 0);
   assert.equal(a.borrados, 1);
   assert.ok(bajadas < 9, `debe parar, no terminar las nueve (fueron ${bajadas})`);
+});
+
+// -----------------------------------------------------------------------
+// Residuo 3: una descarga fallida sobre un capítulo que otro perfil
+// conserva no puede dejar páginas huérfanas. `deleteChapter` ya hace bien
+// en no tocar las páginas del otro dueño —por eso devuelve el
+// `pagesCount` vigente en vez de borrar—; lo que faltaba era que ESTE
+// intento limpiara, de las páginas que escribió ÉL MISMO, las que caen
+// por ENCIMA de ese `pagesCount` —las que escribió de más y que nadie más
+// necesita—. Las que SÍ caen dentro del `pagesCount` vigente no se tocan,
+// aunque este intento también las haya escrito: son justo las que el otro
+// dueño necesita.
+// -----------------------------------------------------------------------
+
+test('residuo 3: si el capítulo sobrevive por tener otro dueño, se borran solo las páginas de este intento que sobran del pagesCount vigente', async () => {
+  // 9 páginas, CONCURRENCIA = 3: tandas [0,1,2] [3,4,5] [6,7,8]. La página 6
+  // falla del todo (sin abortar: no es cuota ni host), así que el bucle
+  // sigue y también se escriben 7 y 8. El capítulo sobrevive con
+  // pagesCount = 6 (lo que ya tenía el otro dueño): 7 y 8 son de más.
+  const a = almacenFalso(6);
+
+  const res = await downloadChapter({
+    manga,
+    chapter,
+    perfil: PERFIL,
+    pageUrls: paginas(9),
+    fetchImage: async (url) => {
+      if (url.endsWith('6.webp')) throw new Error('404 no existe');
+      return unaImagen(100);
+    },
+    store: a.store,
+  });
+
+  assert.equal(res.ok, false);
+  assert.deepEqual(a.guardadas.sort((x, y) => x - y), [0, 1, 2, 3, 4, 5, 7, 8]);
+  assert.equal(a.sueltasBorradas.length, 1);
+  assert.equal(a.sueltasBorradas[0].chapterId, 'cap-1');
+  assert.deepEqual(a.sueltasBorradas[0].indices.sort((x, y) => x - y), [7, 8]);
+});
+
+test('residuo 3: si todo lo escrito por este intento cae dentro del pagesCount vigente, no se borra ninguna página suelta', async () => {
+  // El mismo fallo en la página 2, pero el otro dueño ya tenía un
+  // pagesCount (10) mayor que cualquier índice que este intento de 4
+  // páginas pudiera escribir: nada de lo suyo sobra.
+  const a = almacenFalso(10);
+
+  const res = await downloadChapter({
+    manga,
+    chapter,
+    perfil: PERFIL,
+    pageUrls: paginas(4),
+    fetchImage: async (url) => {
+      if (url.endsWith('2.webp')) throw new Error('404 no existe');
+      return unaImagen(100);
+    },
+    store: a.store,
+  });
+
+  assert.equal(res.ok, false);
+  assert.equal(a.sueltasBorradas.length, 0, 'nada de lo escrito por este intento sobra del pagesCount vigente');
+});
+
+test('residuo 3: si nadie sobrevive (deleteChapter devuelve null), no se intenta ninguna limpieza extra', async () => {
+  const a = almacenFalso(null);
+
+  const res = await downloadChapter({
+    manga,
+    chapter,
+    perfil: PERFIL,
+    pageUrls: paginas(CONCURRENCIA + 1),
+    fetchImage: async (url) => {
+      if (url.endsWith('1.webp')) throw new Error('404 no existe');
+      return unaImagen(100);
+    },
+    store: a.store,
+  });
+
+  assert.equal(res.ok, false);
+  assert.equal(a.borrados, 1, 'deleteChapter ya se encargó de borrarlo todo');
+  assert.equal(a.sueltasBorradas.length, 0, 'sin pagesCount que proteger, no hay nada más que limpiar aquí');
 });
 
 test('onProgress acaba contando todas las páginas', async () => {

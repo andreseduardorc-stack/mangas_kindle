@@ -25,11 +25,12 @@ import { borrarDatosDePerfil } from '../services/storage';
 import {
   listDownloadedChapters,
   liberarCapitulosDelPerfil,
+  liberarCapitulosSinDueno,
   deleteAllChapters,
   storageUsage,
   type DownloadedChapterMeta,
 } from '../services/offlineStore';
-import { desglosarEspacioPorPerfil } from '../services/espacioPorPerfil';
+import { desglosarEspacioPorPerfil, bytesSinDueno } from '../services/espacioPorPerfil';
 
 // ---------------------------------------------------------------------------
 // El panel de quien administra: gestionar perfiles, y ver y liberar el
@@ -226,6 +227,32 @@ export const AdminView: React.FC<AdminViewProps> = ({ onVolver }) => {
     refrescarEspacio();
   }
 
+  // Residuo 2: capítulos sin ningún dueño vivo —`owners: []` de una
+  // adopción que falló o de una base importada, o `owners` que ya solo
+  // apunta a perfiles borrados—. No aparecen en la columna de ningún
+  // perfil (`desglosarEspacioPorPerfil` reparte por perfil VIVO), pero sí
+  // suman en `totalBytesReales`, más abajo: sin esta fila, quien administra
+  // veía ceros en todos los perfiles y un total de cientos de MB, sin más
+  // salida que «Vaciar todas las descargas».
+  async function handleLiberarSinDueno() {
+    if (sinDuenoBytes === 0) return;
+
+    const confirmado = window.confirm(
+      `¿Liberar ${mb(sinDuenoBytes)} de capítulos sin dueño? Son de una adopción que falló o de perfiles ya borrados: ningún perfil los enseña, pero siguen ocupando espacio en este dispositivo. Esto no se puede deshacer.`
+    );
+    if (!confirmado) return;
+
+    try {
+      await liberarCapitulosSinDueno(perfilesVivos);
+      setErrorEspacio(null);
+    } catch (err) {
+      console.warn('No se pudieron liberar los capítulos sin dueño', err);
+      setErrorEspacio('No se pudieron liberar los capítulos sin dueño. Vuelve a intentarlo.');
+      return;
+    }
+    refrescarEspacio();
+  }
+
   // `deleteAllChapters` nunca lanza —atrapa sus propios fallos de IndexedDB y
   // se queda callada (ver `offlineStore.ts`)—, así que aquí no hace falta
   // (ni sería honesto fingir) un `catch`: simplemente se refresca después.
@@ -248,6 +275,12 @@ export const AdminView: React.FC<AdminViewProps> = ({ onVolver }) => {
   // comentario de `espacioPorPerfil.ts`): cada capítulo cuenta aquí UNA sola
   // vez, lo tenga quien lo tenga.
   const totalBytesReales = metas ? metas.reduce((s, m) => s + m.bytes, 0) : 0;
+
+  // Residuo 2: quién cuenta como "vivo" para repartir el espacio. Un
+  // capítulo cuyos dueños ya no están aquí no es de ningún perfil que el
+  // panel pueda enseñar (ver `bytesSinDueno` / `esHuerfano` en duenos.ts).
+  const perfilesVivos = new Set(perfiles.map((p) => p.id));
+  const sinDuenoBytes = metas ? bytesSinDueno(metas, perfilesVivos) : 0;
 
   return (
     <div className="fixed inset-0 z-50 overflow-y-auto bg-[#fbf9f4] font-serif text-[#1a1918]">
@@ -484,6 +517,24 @@ export const AdminView: React.FC<AdminViewProps> = ({ onVolver }) => {
                       </div>
                     );
                   })}
+                </div>
+
+                <div className="flex items-center justify-between gap-3 p-3 font-sans rounded-lg border border-[#e2ddd0]">
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold truncate">Sin dueño / de perfiles borrados</div>
+                    <div className="text-[11px] text-[#78746a]">
+                      {mb(sinDuenoBytes)} que no aparecen en ningún perfil —una adopción que falló, o
+                      perfiles ya borrados—, pero siguen ocupando espacio en este dispositivo.
+                    </div>
+                  </div>
+                  <button
+                    onClick={handleLiberarSinDueno}
+                    disabled={sinDuenoBytes === 0}
+                    className="shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#d8d2be] bg-[#eeebd9] hover:bg-[#e4dfcd] disabled:opacity-50 disabled:hover:bg-[#eeebd9] text-[11px] font-semibold text-[#2c2b29] transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2c2b29]"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Liberar
+                  </button>
                 </div>
 
                 <div className="rounded-lg border border-[#e2ddd0] p-3 font-sans text-[11px] text-[#4a4740] space-y-1">

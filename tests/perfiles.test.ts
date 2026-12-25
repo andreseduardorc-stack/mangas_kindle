@@ -338,6 +338,16 @@ test('renameProfile y setPassword lanzan si el id no existe', () => {
   assert.throws(() => setPassword('fantasma', 'claveNueva'), /no existe/i);
 });
 
+// Residuo 4: `deleteProfile` volvía en silencio con un id que no existe,
+// justo lo contrario de lo que ya hacían sus hermanas de arriba —y de lo
+// que el propio comentario de `renameProfile` afirmaba que `deleteProfile`
+// ya hacía—. Un `return` silencioso esconde que quien llamó se equivocó de
+// id, lo mismo que un `throw` evita en `renameProfile` y `setPassword`.
+test('deleteProfile lanza si el id no existe, igual que renameProfile y setPassword', () => {
+  createProfile('Andrés', 'clave');
+  assert.throws(() => deleteProfile('fantasma'), /no existe/i);
+});
+
 // -----------------------------------------------------------------------
 // Tarea 4 — las claves personales, por perfil
 // -----------------------------------------------------------------------

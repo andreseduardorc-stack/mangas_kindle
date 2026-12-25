@@ -11,7 +11,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { conDueno, sinDueno, esDe } from '../src/services/duenos.ts';
+import { conDueno, sinDueno, esDe, esHuerfano } from '../src/services/duenos.ts';
 import type { DownloadedChapterMeta } from '../src/services/offlineStore.ts';
 
 const meta = (owners: string[]): DownloadedChapterMeta => ({
@@ -70,4 +70,24 @@ test('sinDueno no muta los metadatos originales', () => {
   const original = meta(['a', 'b']);
   sinDueno(original, 'a');
   assert.deepEqual(original.owners, ['a', 'b']);
+});
+
+// Residuo 2: el panel de administración necesita distinguir "sin dueño vivo"
+// (owners vacío, o solo ids de perfiles ya borrados) de lo que sí es de
+// alguien, para poder enseñarlo y liberarlo aparte.
+test('esHuerfano: sin owners, es huérfano', () => {
+  assert.equal(esHuerfano(meta([]), new Set(['a', 'b'])), true);
+});
+
+test('esHuerfano: con un dueño que ya no está entre los perfiles vivos, es huérfano', () => {
+  assert.equal(esHuerfano(meta(['perfil-borrado']), new Set(['a', 'b'])), true);
+});
+
+test('esHuerfano: con un dueño vivo, NO es huérfano, aunque la lista también tenga dueños borrados', () => {
+  assert.equal(esHuerfano(meta(['a', 'perfil-borrado']), new Set(['a', 'b'])), false);
+});
+
+test('esHuerfano: owners ausente se trata igual que vacío', () => {
+  const viejo = { ...meta([]), owners: undefined } as unknown as DownloadedChapterMeta;
+  assert.equal(esHuerfano(viejo, new Set(['a'])), true);
 });

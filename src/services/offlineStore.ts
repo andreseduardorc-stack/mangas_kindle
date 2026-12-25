@@ -24,7 +24,7 @@
 // decida: es el puerto, no la decisión.
 // ---------------------------------------------------------------------------
 
-import { conDueno, sinDueno, esDe } from './duenos';
+import { conDueno, sinDueno, esDe, esHuerfano } from './duenos';
 
 export interface DownloadedChapterMeta {
   chapterId: string;
@@ -41,7 +41,22 @@ export interface DownloadedChapterMeta {
 export interface OfflineStore {
   savePage(chapterId: string, index: number, blob: Blob): Promise<void>;
   commitChapter(meta: DownloadedChapterMeta, perfil: string): Promise<void>;
-  deleteChapter(chapterId: string, perfil: string): Promise<void>;
+  /**
+   * Devuelve el `pagesCount` vigente si el capítulo SOBREVIVE por tener
+   * otro dueño —sus páginas no se tocan—, o `null` si no sobrevive nadie
+   * (sus páginas sí se borraron, todas). Residuo 3: `chapterDownloader` lo
+   * usa para saber qué índices de un intento fallido son de verdad basura
+   * —los que escribió ÉL y caen por encima de ese `pagesCount`— sin
+   * arriesgarse a borrar una página que el dueño que queda sigue
+   * necesitando.
+   */
+  deleteChapter(chapterId: string, perfil: string): Promise<number | null>;
+  /**
+   * Borra páginas sueltas por índice, sin mirar metadatos ni dueños: es
+   * responsabilidad de quien llama no pedir un índice que alguien todavía
+   * necesite (ver el `pagesCount` que devuelve `deleteChapter`).
+   */
+  deletePaginasSueltas(chapterId: string, indices: number[]): Promise<void>;
 }
 
 const DB_NAME = 'mangas-offline';
@@ -193,9 +208,12 @@ async function commitChapter(meta: DownloadedChapterMeta, perfil: string): Promi
  * limpiada por `chapterDownloader.ts` tras un fallo a medias— no tiene
  * dueños que gestionar: se borra sin más, que es lo que hacía esta función
  * antes de que existieran los perfiles.
+ *
+ * El valor de vuelta (ver `OfflineStore`) es el `pagesCount` vigente si
+ * sobrevive otro dueño, o `null` si no sobrevive nadie.
  */
-async function deleteChapter(chapterId: string, perfil: string): Promise<void> {
-  if (!offlineAvailable()) return;
+async function deleteChapter(chapterId: string, perfil: string): Promise<number | null> {
+  if (!offlineAvailable()) return null;
 
   const db = await openDb();
 
@@ -204,27 +222,54 @@ async function deleteChapter(chapterId: string, perfil: string): Promise<void> {
   const existente = await pedir<DownloadedChapterMeta | undefined>(metaStore.get(chapterId));
 
   let borrarPaginas = true;
+  let pagesCountSuperviviente: number | null = null;
   if (existente) {
     const resultado = sinDueno(existente, perfil);
     borrarPaginas = resultado.borrarPaginas;
-    if (borrarPaginas) metaStore.delete(chapterId);
-    else metaStore.put(resultado.meta);
+    if (borrarPaginas) {
+      metaStore.delete(chapterId);
+    } else {
+      metaStore.put(resultado.meta);
+      pagesCountSuperviviente = resultado.meta.pagesCount;
+    }
   } else {
     metaStore.delete(chapterId);
   }
 
   await done(metaTx);
 
-  if (!borrarPaginas) return; // sigue teniendo dueños: sus páginas se quedan
+  if (!borrarPaginas) return pagesCountSuperviviente; // sigue teniendo dueños: sus páginas se quedan
 
   const tx = db.transaction(PAGES, 'readwrite');
   const store = tx.objectStore(PAGES);
   const claves = await pedir<IDBValidKey[]>(store.index('chapterId').getAllKeys(chapterId));
   for (const clave of claves) store.delete(clave);
   await done(tx);
+
+  return null;
 }
 
-export const offlineStore: OfflineStore = { savePage, commitChapter, deleteChapter };
+/**
+ * Borra páginas sueltas por índice, sin tocar metadatos ni mirar dueños.
+ * Residuo 3: es lo que usa `chapterDownloader` para limpiar, de un intento
+ * fallido que sobrevivió por tener otro dueño, justo los índices que ESE
+ * intento escribió y que caen por encima del `pagesCount` que devolvió
+ * `deleteChapter` —los que de verdad no necesita nadie—. Quien llama es
+ * quien decide qué índices son seguros de borrar; este puerto no vuelve a
+ * mirar quién es dueño de nada, igual que `savePage` no decide si hace
+ * falta guardar.
+ */
+async function deletePaginasSueltas(chapterId: string, indices: number[]): Promise<void> {
+  if (!offlineAvailable() || indices.length === 0) return;
+
+  const db = await openDb();
+  const tx = db.transaction(PAGES, 'readwrite');
+  const store = tx.objectStore(PAGES);
+  for (const index of indices) store.delete(`${chapterId}#${index}`);
+  await done(tx);
+}
+
+export const offlineStore: OfflineStore = { savePage, commitChapter, deleteChapter, deletePaginasSueltas };
 
 /**
  * Las páginas de un capítulo descargado, en orden, o null si no lo está.
@@ -294,6 +339,34 @@ export async function chapterExists(chapterId: string): Promise<boolean> {
     return meta !== undefined;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Los IDS de TODOS los capítulos con metadatos guardados, de cualquier
+ * perfil o de ninguno, con una ÚNICA consulta `getAllKeys()` sobre el
+ * almacén de capítulos —`chapterId` es su `keyPath`, así que las claves YA
+ * son los ids, sin ningún índice de por medio—.
+ *
+ * Residuo 1: antes de esto, la ficha de una serie comprobaba capítulo por
+ * capítulo con `chapterExists`, que abre su propia transacción de solo
+ * lectura POR LLAMADA — con mil capítulos, mil transacciones. Quien llama
+ * interseca este conjunto en memoria contra los ids que de verdad le
+ * interesan; a propósito **no** filtra por dueño, igual que `chapterExists`:
+ * es la misma pregunta de "¿hay bytes de esto en el aparato?", solo que para
+ * todos los capítulos de golpe en vez de uno.
+ */
+export async function listarIdsDescargados(): Promise<Set<string>> {
+  if (!offlineAvailable()) return new Set();
+
+  try {
+    const db = await openDb();
+    const claves = await pedir<IDBValidKey[]>(
+      db.transaction(CHAPTERS, 'readonly').objectStore(CHAPTERS).getAllKeys()
+    );
+    return new Set(claves as string[]);
+  } catch {
+    return new Set();
   }
 }
 
@@ -393,6 +466,58 @@ export async function liberarCapitulosDelPerfil(perfil: string): Promise<number>
     await deleteChapter(m.chapterId, perfil);
   }
   return propios.length;
+}
+
+/**
+ * Borra un capítulo ENTERO —metadatos y páginas— sin pasar por `owners`.
+ * Solo para `liberarCapitulosSinDueno`, más abajo: ahí la lista de dueños,
+ * si la hay, apunta a perfiles que ya no existen, así que "soltarlo"
+ * (quitar un perfil de la lista, como hace `deleteChapter`) no tiene
+ * sentido —no hay a quién quitar—. Igual que `deleteAllChapters`, pero de
+ * un capítulo, no de todos.
+ */
+async function borrarCapituloEntero(chapterId: string): Promise<void> {
+  const db = await openDb();
+
+  const metaTx = db.transaction(CHAPTERS, 'readwrite');
+  metaTx.objectStore(CHAPTERS).delete(chapterId);
+  await done(metaTx);
+
+  const tx = db.transaction(PAGES, 'readwrite');
+  const store = tx.objectStore(PAGES);
+  const claves = await pedir<IDBValidKey[]>(store.index('chapterId').getAllKeys(chapterId));
+  for (const clave of claves) store.delete(clave);
+  await done(tx);
+}
+
+/**
+ * Libera los capítulos sin ningún dueño vivo —`owners` vacío, o con ids que
+ * ya no corresponden a ningún perfil de `perfilesVivos` (residuo 2, ver
+ * `esHuerfano` en `duenos.ts`)—. Es el botón «Liberar» de la fila «Sin
+ * dueño / de perfiles borrados» del panel de administración: esos bytes no
+ * aparecen en ninguna columna de ningún perfil, así que no hay «soltar»
+ * posible más que borrarlos del todo.
+ *
+ * Devuelve cuántos capítulos liberó, para refrescar el panel sin una
+ * segunda consulta. `0` tanto si no había ninguno como si falló: a
+ * diferencia de `adoptarCapitulosSinDueno`, aquí no hace falta distinguir
+ * los dos casos —no hay un reintento automático que dependa de saberlo—,
+ * así que se sigue el mismo criterio que `liberarCapitulosDelPerfil`.
+ */
+export async function liberarCapitulosSinDueno(perfilesVivos: ReadonlySet<string>): Promise<number> {
+  if (!offlineAvailable()) return 0;
+
+  try {
+    const metas = await listDownloadedChapters();
+    const huerfanos = metas.filter((m) => esHuerfano(m, perfilesVivos));
+    for (const m of huerfanos) {
+      await borrarCapituloEntero(m.chapterId);
+    }
+    return huerfanos.length;
+  } catch (err) {
+    console.warn('liberarCapitulosSinDueno: no se pudo liberar', err);
+    return 0;
+  }
 }
 
 export async function deleteAllChapters(): Promise<void> {

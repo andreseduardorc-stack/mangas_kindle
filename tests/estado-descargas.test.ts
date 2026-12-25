@@ -69,6 +69,19 @@ test('un índice de partida negativo no revienta: se trata como 0', () => {
   );
 });
 
+// Residuo 5: «Los 5 siguientes» tiene la misma ventana que ya se cerró en el
+// botón individual (MENOR 13): mientras el efecto que consulta el almacén no
+// ha terminado, el estado real de un capítulo puede ser "si" o "ajeno" —no
+// se sabe todavía—, y encolarlo igual bajaría de nuevo por red algo que ya
+// está en el disco. 'desconocido' tiene que quedar fuera de lo pendiente,
+// igual que 'si' y 'ajeno', no caer del lado de "hay que bajarlo".
+test('un capítulo "desconocido" no entra en lo pendiente: todavía no se sabe si ya está en el aparato', () => {
+  const capitulos = [cap('1'), cap('2'), cap('3')];
+  const estadoDe = (id: string) => ({ '1': 'desconocido', '2': 'no', '3': 'no' })[id];
+  const pendientes = pendientesDeDescargaReal(capitulos, estadoDe, 0, 5);
+  assert.deepEqual(pendientes.map((c) => c.id), ['2', '3']);
+});
+
 // El hallazgo de la ronda 1: soltar un capítulo que otro perfil conserva no
 // lo deja "no descargado" —los bytes siguen en el disco—, así que el estado
 // que queda es "ajeno", no "no". Confundirlos deja que un "Descargar"

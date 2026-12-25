@@ -42,6 +42,12 @@ export function estadosPorCapitulo(
  * de `desdeIndice`. Un capítulo «ajeno» ya tiene sus bytes en el aparato —de
  * otro perfil—, así que no entra aquí: volver a bajarlo gastaría red por
  * algo que ya está en el disco. Lo mismo que uno «si» (ya es mío).
+ *
+ * Y lo mismo que uno «desconocido»: mientras no se sepa si es «si» o
+ * «ajeno», encolarlo es la misma apuesta que el botón individual ya se
+ * niega a dejar hacer (ver `MangaDetailModal`, MENOR 13) — mejor no bajarlo
+ * todavía que arriesgarse a pedir por red algo que, en cuanto termine de
+ * comprobarse, puede resultar que ya estaba en el disco.
  */
 export function pendientesDeDescargaReal<T extends { id: string }>(
   capitulos: readonly T[],
@@ -53,7 +59,7 @@ export function pendientesDeDescargaReal<T extends { id: string }>(
     .slice(Math.max(0, desdeIndice))
     .filter((c) => {
       const estado = estadoDe(c.id);
-      return estado !== 'si' && estado !== 'ajeno';
+      return estado !== 'si' && estado !== 'ajeno' && estado !== 'desconocido';
     })
     .slice(0, limite);
 }

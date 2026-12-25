@@ -338,8 +338,9 @@ export function currentProfile(): Profile | null {
  * Cambia el nombre de un perfil, con las mismas reglas que al crearlo. Un id
  * que no existe lanza en vez de recorrer la lista sin tocar nada y guardarla
  * igual: lo contrario sería un éxito silencioso que esconde que quien llamó
- * se equivocó de id, lo mismo que ya hace `deleteProfile` con el último
- * administrador.
+ * se equivocó de id. Residuo 4: `setPassword` ya hacía lo mismo, pero
+ * `deleteProfile` no —volvía en silencio con un id fantasma—, así que las
+ * tres ahora lanzan igual ante el mismo error.
  */
 export function renameProfile(id: string, name: string): void {
   const limpio = validarNombre(name);
@@ -374,15 +375,19 @@ export function setPassword(id: string, password: string): void {
 }
 
 /**
- * Borra un perfil. El último administrador no se puede borrar: sin esto, un
- * olvido o una prueba a medio hacer podría dejar la biblioteca entera sin
+ * Borra un perfil. Un id que no existe lanza (ver `renameProfile`): lo
+ * contrario sería un éxito silencioso que esconde que quien llamó se
+ * equivocó de id. El último administrador tampoco se puede borrar: sin eso,
+ * un olvido o una prueba a medio hacer podría dejar la biblioteca entera sin
  * nadie que pueda entrar al panel de administración, sin ninguna forma de
  * arreglarlo desde la propia web.
  */
 export function deleteProfile(id: string): void {
   const perfiles = leerLista();
   const objetivo = perfiles.find((p) => p.id === id);
-  if (!objetivo) return;
+  if (!objetivo) {
+    throw new Error('No existe un perfil con ese id.');
+  }
 
   if (objetivo.role === 'admin' && !perfiles.some((p) => p.role === 'admin' && p.id !== id)) {
     throw new Error('No se puede borrar al último administrador.');
