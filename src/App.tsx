@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import type { Manga, Chapter, Bookmark, ReaderSettings, KindleSystemSettings } from './types';
 import {
   loadLibrary,
@@ -15,6 +15,8 @@ import { KindleStatusBar } from './components/KindleStatusBar';
 import { KindleTopBar } from './components/KindleTopBar';
 import { KindleBottomNav } from './components/KindleBottomNav';
 import type { TabType } from './components/KindleBottomNav';
+import { parsearRuta, rutaDe, resolverRutaMuerta, tocaUsarBack } from './services/rutas';
+import type { Ruta, EstadoNavegacion } from './services/rutas';
 import { KindleQuickSettingsDrawer } from './components/KindleQuickSettingsDrawer';
 import { HomeView } from './components/HomeView';
 import { LibraryView } from './components/LibraryView';
@@ -23,8 +25,28 @@ import { ImportView } from './components/ImportView';
 import { MangaDetailModal } from './components/MangaDetailModal';
 import { KindleReader } from './components/KindleReader';
 import { BookmarksModal } from './components/BookmarksModal';
+import { AdminView } from './components/AdminView';
 import { ensureFreshOlympusCatalog } from './services/olympusService';
+import { currentProfile } from './services/profiles';
 import { Smartphone, Monitor } from 'lucide-react';
+
+// Fuera del componente, y siempre la misma referencia: así el `useEffect` de
+// más abajo que sincroniza la URL con `rutaViva` (y el linter de hooks) lo
+// tratan como estable, igual que la constante equivalente dentro de
+// `resolverRutaMuerta` (rutas.ts). Un objeto nuevo en cada render dispararía
+// ese efecto de más y, aquí, el aviso de "dependencia inestable" del linter.
+const INICIO_SIN_ADMIN: Ruta = { vista: 'tab', tab: 'home' };
+
+// `resolverRutaMuerta` no sabe de roles —solo compara ids contra la
+// biblioteca—; esta función cierra ese hueco para `#/admin`. Con cualquier
+// rol que no sea `admin`, cae a Inicio igual que una ruta muerta: no se
+// enseña ningún error, esto no es seguridad (las claves están en claro, ver
+// `profiles.ts`), es solo que no tiene sentido enseñar el panel a quien no
+// puede usarlo. Devuelve la misma referencia de `ruta` cuando no hace falta
+// corregir nada, por el mismo motivo que `INICIO_SIN_ADMIN` es constante.
+function conGuardaDeAdmin(ruta: Ruta, esAdmin: boolean): Ruta {
+  return ruta.vista === 'admin' && !esAdmin ? INICIO_SIN_ADMIN : ruta;
+}
 
 export const App: React.FC = () => {
   const [library, setLibrary] = useState<Manga[]>(() => loadLibrary());
@@ -32,19 +54,91 @@ export const App: React.FC = () => {
   const [readerSettings, setReaderSettings] = useState<ReaderSettings>(() => loadReaderSettings());
   const [systemSettings, setSystemSettings] = useState<KindleSystemSettings>(() => loadSystemSettings());
 
-  const [activeTab, setActiveTab] = useState<TabType>('home');
+  // La posición (pestaña, ficha abierta, capítulo y página) vive en el ancla
+  // de la URL, no en useState: así una recarga o un «atrás» del navegador
+  // devuelven a donde estabas en vez de siempre a Inicio. `ruta` es la lectura
+  // en crudo del hash; `rutaViva` (más abajo) es `ruta` ya corregida contra la
+  // biblioteca, y es de `rutaViva` —no de `ruta`— de donde salen `activeTab`,
+  // `selectedManga` y `activeReader`.
+  const [ruta, setRuta] = useState<Ruta>(() => parsearRuta(window.location.hash));
+
+  // La pestaña de fondo no está en la URL cuando se abre una ficha o el
+  // lector por encima (`#/serie/…`, `#/leer/…` no llevan pestaña): se
+  // recuerda la última vista para que esas capas no dejen la pantalla en
+  // blanco detrás.
+  const [ultimaPestaña, setUltimaPestaña] = useState<TabType>(() =>
+    ruta.vista === 'tab' ? ruta.tab : 'home'
+  );
+
   const [isQuickSettingsOpen, setIsQuickSettingsOpen] = useState(false);
   const [isBookmarksOpen, setIsBookmarksOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedManga, setSelectedManga] = useState<Manga | null>(null);
-  const [activeReader, setActiveReader] = useState<{
-    manga: Manga;
-    chapter: Chapter;
-    page: number;
-  } | null>(null);
 
   // Kindle Frame Bezel simulation toggle (Kindle Paperwhite frame)
   const [showKindleBezel, setShowKindleBezel] = useState<boolean>(false);
+
+  // El ancla no dispara ningún evento de React: hay que escuchar `hashchange`
+  // a mano para enterarse de que «atrás», «adelante» o un enlace cambiaron
+  // de ruta.
+  useEffect(() => {
+    const onHashChange = () => setRuta(parsearRuta(window.location.hash));
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  // Una ruta muerta no puede atrapar: si el manga o el capítulo de la URL ya
+  // no existen (se borraron, o alguien guardó el enlace y cambió de serie),
+  // hay que pintar la vista más cercana que sí exista **en este mismo
+  // render** — no basta con reescribir la URL en un efecto y esperar a que
+  // llegue un `hashchange` que `history.replaceState` no dispara. `rutaViva`
+  // es justo eso: el resultado de `resolverRutaMuerta` (pura, con sus
+  // propias pruebas), calculado aquí para que `activeTab`, `selectedManga` y
+  // `activeReader` lean de él en vez de leer `ruta` a secas.
+  const idsDeManga = library.map((m) => m.id);
+
+  // IMPORTANTE 4 — memoizado por `mangaId`, no recalculado en cada render.
+  // `loadChapters` hace un `JSON.parse` del mapa ENTERO de
+  // `kindle_manga_chapters_v2` —todas las series abiertas alguna vez, no solo
+  // esta— y encima reescribe capítulo a capítulo la URL de cada página con el
+  // CDN vigente. Antes de esta rama solo había una lectura (la de
+  // `allChapters`, más abajo); ahora hay tres —aquí, en `activeReader` y la de
+  // `allChapters`— y las tres comparten el mismo `mangaId` cuando
+  // `rutaViva.vista === 'leer'` (`resolverRutaMuerta` nunca cambia el
+  // `mangaId` de una ruta «leer»: solo la degrada a «serie» o a Inicio). Un
+  // solo cálculo basta para las tres, y pasar de página ya no dispara tres
+  // parseos por cada `setLibrary` de `handleUpdateProgress`.
+  //
+  // Estabilizar la referencia importa además para quien la recibe:
+  // `KindleReader.tsx` dispara una petición de red al CDN cada vez que
+  // cambia la referencia de `allChapters` (su efecto de sincronización),
+  // así que sin memo esa petición se repetía en cada render de aquí arriba,
+  // no solo al cambiar de capítulo de verdad.
+  const mangaIdDeLectura = ruta.vista === 'leer' ? ruta.mangaId : null;
+  const allChapters = useMemo(
+    () => (mangaIdDeLectura ? loadChapters(mangaIdDeLectura) : []),
+    [mangaIdDeLectura]
+  );
+  const idsDeCapitulo = allChapters.map((c) => c.chapterNumber);
+  const rutaCorregida = resolverRutaMuerta(ruta, idsDeManga, idsDeCapitulo);
+  const rutaViva = conGuardaDeAdmin(rutaCorregida, currentProfile()?.role === 'admin');
+
+  // Ajustes durante el render, no en un efecto: no hay ningún sistema externo
+  // de por medio, solo recordar el último valor de `rutaViva.tab` entre un
+  // render y el siguiente, que es justo el caso que React documenta resolver
+  // así en vez de con un `useEffect` que dispararía una pasada de más.
+  if (rutaViva.vista === 'tab' && rutaViva.tab !== ultimaPestaña) {
+    setUltimaPestaña(rutaViva.tab);
+  }
+
+  // El único efecto secundario de verdad es este: mantener la URL alineada
+  // con `rutaViva` (un sistema externo, el único motivo legítimo para que
+  // esto sea un `useEffect`). Si `resolverRutaMuerta` no corrigió nada,
+  // devuelve la misma referencia que `ruta` y la comparación es gratis.
+  useEffect(() => {
+    if (rutaViva !== ruta) {
+      history.replaceState(history.state, '', rutaDe(rutaViva));
+    }
+  }, [ruta, rutaViva]);
 
   // Olympus rota los slugs de sus series cada pocos días y los viejos dan 404.
   // El refresco del catálogo es lo que devuelve los slugs actuales, así que se
@@ -74,8 +168,74 @@ export const App: React.FC = () => {
     saveSystemSettings(systemSettings);
   }, [systemSettings]);
 
+  // La vista que se pinta: se deriva de `rutaViva` —la versión ya corregida
+  // de `ruta`— en este mismo render, cruzándola con la biblioteca actual.
+  // Leer `ruta` a secas aquí sería el bug que ya se coló una vez: la pantalla
+  // seguiría un render por detrás de la URL mientras no llegara una
+  // navegación real. Con `rutaViva`, pantalla y ancla quedan sincronizadas
+  // ya en este render; el efecto de arriba solo pone la URL al día.
+  const activeTab: TabType = rutaViva.vista === 'tab' ? rutaViva.tab : ultimaPestaña;
+
+  const selectedManga: Manga | null =
+    rutaViva.vista === 'serie' ? (library.find((m) => m.id === rutaViva.mangaId) ?? null) : null;
+
+  const activeReader: { manga: Manga; chapter: Chapter; page: number } | null = (() => {
+    if (rutaViva.vista !== 'leer') return null;
+    const manga = library.find((m) => m.id === rutaViva.mangaId);
+    if (!manga) return null;
+    // La ruta en «leer» implica la ruta cruda también en «leer», con el
+    // mismo id de manga (ver el comentario de `allChapters`, arriba): no hace
+    // falta volver a leer `localStorage` con otro `loadChapters`.
+    const chapter = allChapters.find((c) => c.chapterNumber === rutaViva.capitulo);
+    if (!chapter) return null;
+    return { manga, chapter, page: rutaViva.pagina };
+  })();
+
+  // Cambiar de pestaña, abrir una ficha o un capítulo son saltos de
+  // navegación: se apilan en el historial para que «atrás» los deshaga uno a
+  // uno. Cada entrada que apilamos nosotros queda marcada con una
+  // profundidad creciente en `history.state`: es lo que permite distinguir
+  // «hay un paso propio al que volver» de «se entró aquí por un enlace
+  // directo o una pestaña nueva», sin depender de `history.length` (que
+  // arrastra también la navegación de antes de abrir la app).
+  const estadoNavegacionActual = (): EstadoNavegacion | null => {
+    const estado = history.state as Partial<EstadoNavegacion> | null;
+    return estado && typeof estado.profundidad === 'number' && typeof estado.rutaAnterior === 'string'
+      ? { profundidad: estado.profundidad, rutaAnterior: estado.rutaAnterior }
+      : null;
+  };
+
+  const irA = (r: Ruta) => {
+    const profundidad = (estadoNavegacionActual()?.profundidad ?? 0) + 1;
+    // El hash tal cual estaba ANTES de este salto: es a donde aterriza un
+    // `history.back()` hecho desde la entrada que se va a crear ahora mismo.
+    // Guardarlo es lo que permite a `cerrarCapa` (más abajo) saber si ese
+    // back basta, o si hace falta navegar directo (IMPORTANTE 7).
+    const rutaAnterior = location.hash;
+    location.hash = rutaDe(r);
+    history.replaceState({ profundidad, rutaAnterior } satisfies EstadoNavegacion, '', location.href);
+  };
+
+  // Cerrar una ficha o salir del lector imita el botón «atrás» del navegador
+  // solo cuando ese back aterriza EXACTAMENTE en la ruta padre que se pide
+  // (ver `tocaUsarBack`, rutas.ts). Si la capa se abrió de un salto —enlace
+  // directo, pestaña nueva— o si se encadenaron varios capítulos seguidos sin
+  // volver a la ficha entre medias, un back() aterrizaría dentro de la propia
+  // capa (en el capítulo anterior, p. ej.), así que se navega a la ruta padre
+  // en su lugar: «atrás» sale de un solo toque siempre, no solo a veces.
+  const cerrarCapa = (padre: Ruta) => {
+    if (tocaUsarBack(estadoNavegacionActual(), padre)) {
+      history.back();
+    } else {
+      irA(padre);
+    }
+  };
+
   // Handlers
   const handleToggleLibrary = (manga: Manga) => {
+    // `selectedManga` sale de buscar el id en `library`: en cuanto esta
+    // actualización llegue, el siguiente render ya lo ve con el flag al día,
+    // sin tocar nada aparte.
     setLibrary((prev) => {
       const exists = prev.find((m) => m.id === manga.id);
       if (exists) {
@@ -86,10 +246,6 @@ export const App: React.FC = () => {
         return [{ ...manga, inLibrary: true, addedAt: Date.now() }, ...prev];
       }
     });
-
-    if (selectedManga && selectedManga.id === manga.id) {
-      setSelectedManga((prev) => (prev ? { ...prev, inLibrary: !prev.inLibrary } : null));
-    }
   };
 
   const handleStartReading = (manga: Manga, chapter: Chapter, page = 1) => {
@@ -111,8 +267,10 @@ export const App: React.FC = () => {
       setReaderSettings((prev) => ({ ...prev, readingMode: 'manga-rtl' }));
     }
 
-    setSelectedManga(null);
-    setActiveReader({ manga, chapter, page });
+    // Entrar al lector es abrir un capítulo: se apila, y de paso cierra la
+    // ficha (`selectedManga` sale de `rutaViva.vista === 'serie'`, que deja
+    // de ser cierto en cuanto esto cambia la ruta).
+    irA({ vista: 'leer', mangaId: manga.id, capitulo: chapter.chapterNumber, pagina: page });
   };
 
   const handleUpdateProgress = (
@@ -138,6 +296,18 @@ export const App: React.FC = () => {
         return m;
       })
     );
+
+    // Pasar de página se sustituye, no se apila: un capítulo de 45 páginas no
+    // puede dejar 45 entradas que «atrás» tenga que destejer una a una. Se
+    // conserva `history.state` (la profundidad que marcó `irA` al entrar al
+    // lector): sigue siendo la misma entrada, solo cambia qué página señala.
+    if (activeReader && activeReader.manga.id === mangaId && activeReader.chapter.id === chapterId) {
+      history.replaceState(
+        history.state,
+        '',
+        rutaDe({ vista: 'leer', mangaId, capitulo: activeReader.chapter.chapterNumber, pagina: page })
+      );
+    }
   };
 
   const handleToggleBookmark = (bm: Bookmark) => {
@@ -235,16 +405,16 @@ export const App: React.FC = () => {
             {activeTab === 'home' && (
               <HomeView
                 library={filteredLibrary}
-                onOpenManga={(m) => setSelectedManga(m)}
-                onNavigateToTab={(tab) => setActiveTab(tab)}
+                onOpenManga={(m) => irA({ vista: 'serie', mangaId: m.id })}
+                onNavigateToTab={(tab) => irA({ vista: 'tab', tab })}
               />
             )}
 
             {activeTab === 'library' && (
               <LibraryView
                 library={filteredLibrary}
-                onOpenManga={(m) => setSelectedManga(m)}
-                onNavigateToDiscover={() => setActiveTab('discover')}
+                onOpenManga={(m) => irA({ vista: 'serie', mangaId: m.id })}
+                onNavigateToDiscover={() => irA({ vista: 'tab', tab: 'discover' })}
               />
             )}
 
@@ -252,7 +422,7 @@ export const App: React.FC = () => {
               <DiscoverView
                 library={library}
                 onAddToLibrary={handleToggleLibrary}
-                onOpenManga={(m) => setSelectedManga(m)}
+                onOpenManga={(m) => irA({ vista: 'serie', mangaId: m.id })}
               />
             )}
 
@@ -268,7 +438,7 @@ export const App: React.FC = () => {
           <KindleBottomNav
             activeTab={activeTab}
             onTabChange={(tab) => {
-              setActiveTab(tab);
+              irA({ vista: 'tab', tab });
               setSearchQuery('');
             }}
             libraryCount={library.filter((m) => m.inLibrary).length}
@@ -313,7 +483,7 @@ export const App: React.FC = () => {
       <MangaDetailModal
         manga={selectedManga}
         isOpen={!!selectedManga}
-        onClose={() => setSelectedManga(null)}
+        onClose={() => cerrarCapa({ vista: 'tab', tab: ultimaPestaña })}
         onStartReading={handleStartReading}
         onToggleLibrary={handleToggleLibrary}
         isInLibrary={!!selectedManga && library.some((m) => m.id === selectedManga.id && m.inLibrary)}
@@ -334,8 +504,8 @@ export const App: React.FC = () => {
           manga={activeReader.manga}
           chapter={activeReader.chapter}
           initialPage={activeReader.page}
-          allChapters={loadChapters(activeReader.manga.id)}
-          onBackToLibrary={() => setActiveReader(null)}
+          allChapters={allChapters}
+          onBackToLibrary={() => cerrarCapa({ vista: 'serie', mangaId: activeReader.manga.id })}
           onUpdateProgress={handleUpdateProgress}
           onToggleBookmark={handleToggleBookmark}
           bookmarks={bookmarks}
@@ -344,13 +514,19 @@ export const App: React.FC = () => {
             setReaderSettings((prev) => ({ ...prev, ...upd }))
           }
           onSelectChapter={(nextCh) =>
-            setActiveReader({
-              manga: activeReader.manga,
-              chapter: nextCh,
-              page: 1,
+            irA({
+              vista: 'leer',
+              mangaId: activeReader.manga.id,
+              capitulo: nextCh.chapterNumber,
+              pagina: 1,
             })
           }
         />
+      )}
+
+      {/* Panel de administración */}
+      {rutaViva.vista === 'admin' && (
+        <AdminView onVolver={() => cerrarCapa({ vista: 'tab', tab: ultimaPestaña })} />
       )}
     </div>
   );

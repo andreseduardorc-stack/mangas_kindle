@@ -1,8 +1,14 @@
 import { OLYMPUS_CHAPTERS } from '../data/olympusMangaData';
 import allSeriesData from '../data/olympusAllSeries.json';
 import rawSeriesChapters from '../data/olympusSeriesChapters.json';
-import { componerUrlDeImagen } from './urlImagen';
+import { currentCdn, withCurrentCdn, rememberCdn } from './cdnOlympus';
 import type { Manga, Chapter } from '../types';
+
+// La memoria del host del CDN vive en `cdnOlympus.ts`, sin import de JSON ni de
+// `import.meta.env`: así `storage.ts` puede traer `withCurrentCdn` sin cargar
+// este servicio entero. Se reexportan porque hay código que las consume por
+// este camino y no tiene por qué cambiar de import.
+export { currentCdn, withCurrentCdn, rememberCdn };
 
 // ---------------------------------------------------------------------------
 // Cómo se habla con Olympus
@@ -153,72 +159,6 @@ function writeLocal(key: string, value: string): void {
     localStorage.setItem(key, value);
   } catch {
     // Cuota llena o almacenamiento bloqueado: la app sigue, solo pierde caché.
-  }
-}
-
-// ---------------------------------------------------------------------------
-// El CDN de las imágenes
-//
-// Olympus muda su CDN cada cierto tiempo. `media.imagesolymp.xyz` dejó de
-// resolver y todo pasó a `img.imolbl1.site`, con las rutas idénticas. Eso dejó
-// inservibles de golpe las ~54.000 URLs del volcado empaquetado, que además se
-// devuelven ANTES que la carga en vivo: el lector se quedaba en blanco pidiendo
-// imágenes a un host que ya no existe, y daba igual que Olympus funcionase.
-//
-// El arreglo no es reescribir el volcado, que volvería a caducar en la próxima
-// mudanza. Es quedarse con la ruta, que no cambia, y ponerle delante el host que
-// Olympus use hoy. Ese host se aprende solo: la primera página de capítulo que
-// llegue en vivo (`rememberCdn` en `fetchOlympusChapterPages`) trae la URL
-// buena, porque es el único sitio donde Olympus sigue mandando un host
-// absoluto — las portadas del catálogo ya vienen como ruta relativa.
-// ---------------------------------------------------------------------------
-
-/** El último host conocido. Solo manda hasta que el catálogo diga otro. */
-const CDN_FALLBACK = 'https://img.imolbl1.site';
-const CDN_CACHE_KEY = 'olympus.cdn.v1';
-
-/**
- * El sitio que sirve las portadas cuando Olympus manda una ruta relativa
- * (`/img/<ancho>/<hash>.webp`), en vez de la URL absoluta de antes. No muda
- * con el CDN de las páginas: es el propio dominio de Olympus.
- */
-const OLYMPUS_SITE = 'https://olympusxyz.com';
-
-let cdnOrigin: string | null = null;
-
-/** El host del CDN que Olympus usa ahora mismo. */
-export function currentCdn(): string {
-  cdnOrigin ??= readLocal(CDN_CACHE_KEY) || CDN_FALLBACK;
-  return cdnOrigin;
-}
-
-/**
- * Recompone la URL de una imagen de Olympus con el host vigente: el CDN para
- * lo que cuelga de `/comics/`, el sitio de Olympus para una ruta relativa. Lo
- * que no es ninguna de las dos cosas —un data URI, una imagen ajena— se
- * devuelve tal cual. La lógica vive en `componerUrlDeImagen`, que es pura y
- * tiene las pruebas; esto solo le pasa el host que toca ahora mismo.
- */
-export function withCurrentCdn(url: string, ancho?: number): string {
-  return componerUrlDeImagen(url, currentCdn(), OLYMPUS_SITE, ancho);
-}
-
-/**
- * Aprende el host mirando una URL recién llegada del catálogo en vivo.
- *
- * Es la única fuente fiable que hay: el día que Olympus vuelva a mudarse, la
- * primera portada que devuelva ya traerá el host nuevo, y todo lo guardado se
- * reescribirá solo, sin tocar el código ni volver a desplegar.
- */
-function rememberCdn(sampleUrl: string | undefined): void {
-  if (!sampleUrl) return;
-  try {
-    const { origin } = new URL(sampleUrl);
-    if (origin === currentCdn()) return;
-    cdnOrigin = origin;
-    writeLocal(CDN_CACHE_KEY, origin);
-  } catch {
-    // No era una URL absoluta: se ignora y sigue valiendo el host que había.
   }
 }
 

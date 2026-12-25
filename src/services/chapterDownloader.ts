@@ -57,11 +57,13 @@ export async function downloadChapter(args: {
   chapter: Chapter;
   pageUrls: string[];
   fetchImage: (url: string, signal: AbortSignal) => Promise<Blob>;
+  /** Quién descarga: el primer dueño que se anota en los metadatos. */
+  perfil: string;
   store?: OfflineStore;
   onProgress?: (p: DownloadProgress) => void;
   signal?: AbortSignal;
 }): Promise<DownloadResult> {
-  const { manga, chapter, pageUrls, fetchImage, store = offlineStore, onProgress } = args;
+  const { manga, chapter, pageUrls, fetchImage, perfil, store = offlineStore, onProgress } = args;
 
   const total = pageUrls.length;
 
@@ -143,17 +145,17 @@ export async function downloadChapter(args: {
     // hacen es ocupar sitio invisible. Medido: un capítulo que falla en la
     // última página dejaba 0,4 MB de basura que no aparecía en ninguna cuenta.
     if (control.signal.aborted && !motivoFatal) {
-      await store.deleteChapter(chapter.id).catch(() => {});
+      await store.deleteChapter(chapter.id, perfil).catch(() => {});
       return { ok: false, failed, bytes, reason: 'cancelado' };
     }
 
     if (motivoFatal) {
-      await store.deleteChapter(chapter.id).catch(() => {});
+      await store.deleteChapter(chapter.id, perfil).catch(() => {});
       return { ok: false, failed: failed.sort((a, b) => a - b), bytes, reason: motivoFatal };
     }
 
     if (failed.length > 0) {
-      await store.deleteChapter(chapter.id).catch(() => {});
+      await store.deleteChapter(chapter.id, perfil).catch(() => {});
       return { ok: false, failed: failed.sort((a, b) => a - b), bytes, reason: 'red' };
     }
 
@@ -165,10 +167,13 @@ export async function downloadChapter(args: {
       pagesCount: total,
       bytes,
       savedAt: Date.now(),
+      owners: [],
     };
 
-    // Lo último, y solo si no faltó nada.
-    await store.commitChapter(meta);
+    // Lo último, y solo si no faltó nada. `commitChapter` es quien de verdad
+    // anota a `perfil` como dueño (vía `conDueno`); aquí solo se manda la
+    // versión fresca de los metadatos.
+    await store.commitChapter(meta, perfil);
 
     return { ok: true, failed: [], bytes };
   } finally {

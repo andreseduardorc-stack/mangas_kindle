@@ -19,21 +19,28 @@ const chapter = { id: 'cap-1', chapterNumber: '7', title: 'Capítulo 7' } as nev
 const paginas = (n: number) =>
   Array.from({ length: n }, (_, i) => `https://img.imolbl1.site/comics/1/${i}.webp`);
 
+/** Quién descarga en estas pruebas. Que llegue hasta el almacén es justo lo que se comprueba. */
+const PERFIL = 'ana';
+
 /** Un almacén de mentira que apunta todo lo que le piden. */
 function almacenFalso() {
   const guardadas: number[] = [];
   const commits: DownloadedChapterMeta[] = [];
+  const perfilesCommit: string[] = [];
+  const perfilesBorrado: string[] = [];
   let borrados = 0;
 
   const store: OfflineStore = {
     async savePage(_id, index) {
       guardadas.push(index);
     },
-    async commitChapter(meta) {
+    async commitChapter(meta, perfil) {
       commits.push(meta);
+      perfilesCommit.push(perfil);
     },
-    async deleteChapter() {
+    async deleteChapter(_id, perfil) {
       borrados++;
+      perfilesBorrado.push(perfil);
     },
   };
 
@@ -41,6 +48,8 @@ function almacenFalso() {
     store,
     guardadas,
     commits,
+    perfilesCommit,
+    perfilesBorrado,
     get borrados() {
       return borrados;
     },
@@ -55,6 +64,7 @@ test('descarga completa: guarda todas las páginas y hace commit', async () => {
   const res = await downloadChapter({
     manga,
     chapter,
+    perfil: PERFIL,
     pageUrls: paginas(5),
     fetchImage: async () => unaImagen(100),
     store: a.store,
@@ -68,6 +78,7 @@ test('descarga completa: guarda todas las páginas y hace commit', async () => {
   assert.equal(a.commits[0].pagesCount, 5);
   assert.equal(a.commits[0].chapterId, 'cap-1');
   assert.equal(a.commits[0].mangaId, 'serie-1');
+  assert.equal(a.perfilesCommit[0], PERFIL, 'el perfil que descarga llega al almacén');
 });
 
 test('una página que no baja deja el capítulo SIN marcar y sin basura', async () => {
@@ -78,6 +89,7 @@ test('una página que no baja deja el capítulo SIN marcar y sin basura', async 
   const res = await downloadChapter({
     manga,
     chapter,
+    perfil: PERFIL,
     pageUrls: paginas(4),
     fetchImage: async (url) => {
       if (url.endsWith('2.webp')) throw new Error('404 no existe');
@@ -91,6 +103,7 @@ test('una página que no baja deja el capítulo SIN marcar y sin basura', async 
   assert.equal(res.reason, 'red');
   assert.equal(a.commits.length, 0, 'no debe hacer commit');
   assert.equal(a.borrados, 1, 'debe limpiar las páginas que sí bajaron');
+  assert.equal(a.perfilesBorrado[0], PERFIL, 'el perfil que limpia llega al almacén');
 });
 
 test('reintenta una página antes de rendirse', async () => {
@@ -100,6 +113,7 @@ test('reintenta una página antes de rendirse', async () => {
   const res = await downloadChapter({
     manga,
     chapter,
+    perfil: PERFIL,
     pageUrls: paginas(3),
     fetchImage: async (url) => {
       if (url.endsWith('1.webp')) {
@@ -122,6 +136,7 @@ test('capítulo sin páginas: motivo «vacio» y sin commit', async () => {
   const res = await downloadChapter({
     manga,
     chapter,
+    perfil: PERFIL,
     pageUrls: [],
     fetchImage: async () => unaImagen(),
     store: a.store,
@@ -139,6 +154,7 @@ test('cuota llena: corta, limpia lo escrito y dice «cuota»', async () => {
   const res = await downloadChapter({
     manga,
     chapter,
+    perfil: PERFIL,
     pageUrls: paginas(9),
     fetchImage: async () => unaImagen(100),
     store: {
@@ -166,6 +182,7 @@ test('un host no permitido corta a la primera, sin reintentar', async () => {
   const res = await downloadChapter({
     manga,
     chapter,
+    perfil: PERFIL,
     pageUrls: paginas(3),
     fetchImage: async () => {
       llamadas++;
@@ -186,6 +203,7 @@ test('un 429 se espera y se reintenta: no tumba el capítulo', async () => {
   const res = await downloadChapter({
     manga,
     chapter,
+    perfil: PERFIL,
     pageUrls: paginas(3),
     fetchImage: async () => {
       if (primeraVez) {
@@ -209,6 +227,7 @@ test('cancelar a mitad: motivo «cancelado», sin commit y sin basura', async ()
   const res = await downloadChapter({
     manga,
     chapter,
+    perfil: PERFIL,
     pageUrls: paginas(9),
     fetchImage: async () => {
       bajadas++;
@@ -233,6 +252,7 @@ test('onProgress acaba contando todas las páginas', async () => {
   await downloadChapter({
     manga,
     chapter,
+    perfil: PERFIL,
     pageUrls: paginas(6),
     fetchImage: async () => unaImagen(100),
     store: a.store,

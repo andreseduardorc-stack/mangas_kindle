@@ -15,6 +15,7 @@ import {
   Check,
   RotateCcw,
   Trash2,
+  HardDriveDownload,
 } from 'lucide-react';
 import type { Manga, Chapter, ReadingMode } from '../types';
 import { loadChapters, saveChapters } from '../services/storage';
@@ -27,11 +28,19 @@ import {
 import {
   offlineAvailable,
   listDownloadedChapters,
+  chapterExists,
+  reclamarCapitulo,
   offlineStore,
   requestPersistence,
 } from '../services/offlineStore';
 import { downloadChapter, type DownloadReason } from '../services/chapterDownloader';
+import {
+  estadosPorCapitulo,
+  pendientesDeDescargaReal,
+  estadoTrasSoltar,
+} from '../services/estadoDescargas';
 import { fetchImageBlob } from '../services/proxyImage';
+import { currentProfile } from '../services/profiles';
 
 /** Cada motivo de fallo dice qué hacer. Un "error" a secas no ayuda a nadie. */
 const AVISOS: Record<DownloadReason, string> = {
@@ -43,7 +52,14 @@ const AVISOS: Record<DownloadReason, string> = {
 };
 
 type EstadoDescarga = {
-  estado: 'no' | 'bajando' | 'si' | 'incompleto';
+  // MENOR 13: 'desconocido' es distinto de 'no'. Mientras el efecto que
+  // consulta `listDownloadedChapters` / `chapterExists` todavía no resolvió,
+  // no hay forma de saber si el capítulo ya tiene bytes en el aparato (de
+  // este perfil o de otro) — tratarlo como 'no' deja el botón "Descargar"
+  // activo sobre un capítulo que, en cuanto termine el cálculo, puede
+  // resultar "ajeno": pulsarlo antes de tiempo baja de nuevo lo que ya
+  // estaba en el disco.
+  estado: 'no' | 'bajando' | 'si' | 'ajeno' | 'incompleto' | 'desconocido';
   pct: number;
   aviso?: string;
 };
@@ -54,7 +70,8 @@ const BotonDescarga: React.FC<{
   titulo: string;
   onDescargar: () => void;
   onBorrar: () => void;
-}> = ({ estado, disponible, titulo, onDescargar, onBorrar }) => {
+  onAdoptar: () => void;
+}> = ({ estado, disponible, titulo, onDescargar, onBorrar, onAdoptar }) => {
   // Pulsar aquí no debe abrir el capítulo: el clic es de la fila entera.
   const sinPropagar = (fn: () => void) => (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -75,6 +92,18 @@ const BotonDescarga: React.FC<{
     );
   }
 
+  if (estado.estado === 'desconocido') {
+    return (
+      <span
+        className={`${base} text-[#b3ad9e]`}
+        aria-label={`Comprobando si ${titulo} ya está en el aparato`}
+        title="Comprobando si ya está en el aparato…"
+      >
+        <Loader2 className="w-4 h-4 animate-spin" />
+      </span>
+    );
+  }
+
   if (estado.estado === 'bajando') {
     return (
       <span
@@ -90,12 +119,25 @@ const BotonDescarga: React.FC<{
     return (
       <button
         onClick={sinPropagar(onBorrar)}
-        aria-label={`Borrar ${titulo} del dispositivo`}
-        title="Descargado. Pulsa para borrarlo del dispositivo"
+        aria-label={`Quitar ${titulo} de tus descargas`}
+        title="Descargado. Pulsa para quitarlo de tus descargas"
         className={`${base} text-[#2f6b3f] hover:bg-[#e0dacb] group`}
       >
         <Check className="w-4 h-4 group-hover:hidden" />
         <Trash2 className="w-4 h-4 hidden group-hover:block" />
+      </button>
+    );
+  }
+
+  if (estado.estado === 'ajeno') {
+    return (
+      <button
+        onClick={sinPropagar(onAdoptar)}
+        aria-label={`Añadir ${titulo} a tus descargas: ya está en el aparato, no hace falta bajarlo de nuevo`}
+        title="Ya en el aparato. Pulsa para añadirlo a tus descargas sin gastar red"
+        className={`${base} text-[#0284c7] hover:bg-[#e0dacb]`}
+      >
+        <HardDriveDownload className="w-4 h-4" />
       </button>
     );
   }
@@ -210,29 +252,71 @@ export const MangaDetailModal: React.FC<MangaDetailModalProps> = ({
   // Descargas
   // -------------------------------------------------------------------------
   const [descargas, setDescargas] = useState<Record<string, EstadoDescarga>>({});
+  // MENOR 13: aparte de `descargas` —que solo lleva entrada para lo que
+  // terminó confirmándose 'si' o 'ajeno'—, hace falta saber si el efecto de
+  // abajo YA terminó de consultar el almacén para ESTOS `manga`/`chapters`.
+  // Sin esto, un capítulo genuinamente "no descargado" (confirmado) y uno
+  // "todavía no se sabe" son indistinguibles: los dos están ausentes de
+  // `descargas`.
+  //
+  // Derivado durante el render, no con un efecto propio que reinicie un
+  // `useState` al vuelo: eso dispararía un `setState` síncrono nada más
+  // entrar al efecto, un render de cascada que el lint del proyecto marca
+  // (y que el efecto de abajo, tal como estaba, no tenía). `ultimoCalculo`
+  // solo se escribe DENTRO de la promesa que ya corre ese efecto —el mismo
+  // sitio donde ya escribe `setDescargas`—, así que no añade ningún aviso
+  // nuevo.
+  const [ultimoCalculo, setUltimoCalculo] = useState<{ manga: Manga | null; chapters: Chapter[] } | null>(
+    null
+  );
+  const calculandoDescargas = ultimoCalculo === null || ultimoCalculo.manga !== manga || ultimoCalculo.chapters !== chapters;
   const [tanda, setTanda] = useState<{ hechos: number; total: number } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const persistenciaPedida = useRef(false);
   const puedeDescargar = offlineAvailable();
 
-  // Qué hay ya guardado de esta serie.
+  // Tres estados, no dos. `listDownloadedChapters(perfil)` ya filtra por
+  // dueño y dice lo que es MÍO. Lo que no es mío puede, aun así, tener bytes
+  // en el aparato —de otro perfil—: `chapterExists` no filtra por dueño a
+  // propósito (ver offlineStore.ts), que es justo lo que hace falta para
+  // distinguir "ajeno" de "no descargado todavía" sin enseñar qué bajó
+  // nadie más. `estadosPorCapitulo` (puro, con prueba propia) es quien
+  // decide cuál gana si un capítulo apareciera en los dos conjuntos.
   useEffect(() => {
     if (!manga) return;
     let vivo = true;
 
-    listDownloadedChapters().then((metas) => {
+    // MENOR 12: sin perfil no hay a quién anotarle nada, y no hay forma de
+    // saber qué es "mío" — mejor no afirmar nada (seguir "calculando" para
+    // siempre, en vez de mentir diciendo "no descargado") que mostrar un
+    // estado que no se puede sostener.
+    const perfil = currentProfile()?.id;
+    if (!perfil) return;
+
+    listDownloadedChapters(perfil).then(async (metas) => {
       if (!vivo) return;
-      const mios: Record<string, EstadoDescarga> = {};
-      for (const m of metas) {
-        if (m.mangaId === manga.id) mios[m.chapterId] = { estado: 'si', pct: 100 };
+
+      const propios = new Set(metas.filter((m) => m.mangaId === manga.id).map((m) => m.chapterId));
+
+      const porComprobar = chapters.filter((ch) => !propios.has(ch.id));
+      const existe = await Promise.all(porComprobar.map((ch) => chapterExists(ch.id)));
+      if (!vivo) return;
+
+      const ajenos = new Set(porComprobar.filter((_, i) => existe[i]).map((ch) => ch.id));
+
+      const estados = estadosPorCapitulo(chapters.map((ch) => ch.id), propios, ajenos);
+      const descargasNuevas: Record<string, EstadoDescarga> = {};
+      for (const [id, estado] of Object.entries(estados)) {
+        descargasNuevas[id] = { estado, pct: estado === 'si' ? 100 : 0 };
       }
-      setDescargas(mios);
+      setDescargas(descargasNuevas);
+      setUltimoCalculo({ manga, chapters });
     });
 
     return () => {
       vivo = false;
     };
-  }, [manga]);
+  }, [manga, chapters]);
 
   // Cerrar la ficha cancela lo que esté bajando: nadie espera que siga por
   // detrás, y dejarlo correr escribiría páginas de un capítulo que ya nadie
@@ -260,7 +344,12 @@ export const MangaDetailModal: React.FC<MangaDetailModalProps> = ({
   }
 
   async function descargarCapitulo(ch: Chapter): Promise<boolean> {
-    if (!displayManga || !puedeDescargar) return false;
+    // MENOR 12: sin perfil no hay a quién anotarle la descarga. Seguir
+    // adelante igual le pondría '' en `owners` — un dueño que ningún perfil
+    // real puede soltar nunca: esos bytes quedarían vivos para siempre,
+    // contando como "compartido" del verdadero dueño que los baje después.
+    const perfil = currentProfile()?.id;
+    if (!displayManga || !puedeDescargar || !perfil) return false;
 
     if (!persistenciaPedida.current) {
       persistenciaPedida.current = true;
@@ -275,11 +364,16 @@ export const MangaDetailModal: React.FC<MangaDetailModalProps> = ({
     try {
       const pageUrls = await urlsDelCapitulo(ch);
 
+      // Tarea 6: `downloadChapter` y `deleteChapter` piden de quién es la
+      // descarga, para anotarlo en los dueños del capítulo. La ficha ya
+      // distingue "ya en el aparato" de otro perfil del estado 'ajeno' (ver
+      // el efecto de `descargas` más arriba, y `BotonDescarga`).
       const res = await downloadChapter({
         manga: displayManga,
         chapter: ch,
         pageUrls,
         fetchImage: fetchImageBlob,
+        perfil,
         signal: control.signal,
         onProgress: (p) =>
           marcar(ch.id, {
@@ -314,9 +408,39 @@ export const MangaDetailModal: React.FC<MangaDetailModalProps> = ({
   }
 
   async function borrarCapitulo(ch: Chapter) {
-    if (!window.confirm(`¿Borrar «${ch.title}» del dispositivo?`)) return;
-    await offlineStore.deleteChapter(ch.id);
-    marcar(ch.id, { estado: 'no', pct: 0 });
+    // MENOR 12: sin perfil no hay de quién soltarlo.
+    const perfil = currentProfile()?.id;
+    if (!perfil) return;
+
+    // Soltar no es borrar del dispositivo si otro perfil lo conserva
+    // (`sinDueno` en duenos.ts): el texto dice lo que de verdad va a pasar
+    // en los dos casos, en vez de prometer un borrado que no siempre ocurre.
+    if (
+      !window.confirm(
+        `¿Quitar «${ch.title}» de tus descargas? Si ningún otro perfil lo tiene, se borra del dispositivo; si alguno lo conserva, sus páginas se quedan.`
+      )
+    )
+      return;
+    await offlineStore.deleteChapter(ch.id, perfil);
+
+    // `deleteChapter` solo borra páginas de verdad cuando no queda ningún
+    // otro dueño: si otro perfil lo conserva, los bytes siguen en el
+    // aparato y el estado que toca es "ajeno", no "no" —si no, un
+    // "Descargar" posterior volvería a pedir por red lo que nunca se fue.
+    const siguenBytes = await chapterExists(ch.id);
+    marcar(ch.id, { estado: estadoTrasSoltar(siguenBytes), pct: 0 });
+  }
+
+  /**
+   * El capítulo ya tiene bytes en el aparato —de otro perfil—: añadirlo
+   * solo entra en `owners`, sin tocar páginas ni pedir nada por red.
+   */
+  async function anadirAMisDescargas(ch: Chapter) {
+    // MENOR 12: sin perfil no hay a quién reclamárselo.
+    const perfil = currentProfile()?.id;
+    if (!perfil) return;
+    const ok = await reclamarCapitulo(ch.id, perfil);
+    if (ok) marcar(ch.id, { estado: 'si', pct: 100 });
   }
 
   /**
@@ -333,10 +457,9 @@ export const MangaDetailModal: React.FC<MangaDetailModalProps> = ({
       0,
       chapters.findIndex((c) => c.id === displayManga.currentChapterId)
     );
-    const pendientes = chapters
-      .slice(desde)
-      .filter((c) => descargas[c.id]?.estado !== 'si')
-      .slice(0, 5);
+    // Ni "si" ni "ajeno" entran aquí: los dos ya tienen bytes en el
+    // aparato, y esto es solo para lo que de verdad hay que bajar de la red.
+    const pendientes = pendientesDeDescargaReal(chapters, (id) => descargas[id]?.estado, desde, 5);
 
     if (pendientes.length === 0) return;
 
@@ -592,11 +715,15 @@ export const MangaDetailModal: React.FC<MangaDetailModalProps> = ({
 
                       <div className="flex items-center space-x-3 text-xs font-sans text-[#635f56]">
                         <BotonDescarga
-                          estado={descargas[ch.id] || { estado: 'no', pct: 0 }}
+                          estado={
+                            descargas[ch.id] ||
+                            (calculandoDescargas ? { estado: 'desconocido', pct: 0 } : { estado: 'no', pct: 0 })
+                          }
                           disponible={puedeDescargar}
                           titulo={ch.title}
                           onDescargar={() => descargarCapitulo(ch)}
                           onBorrar={() => borrarCapitulo(ch)}
+                          onAdoptar={() => anadirAMisDescargas(ch)}
                         />
                         {ch.publishDate && (
                           <span className="flex items-center space-x-1 text-[11px]">

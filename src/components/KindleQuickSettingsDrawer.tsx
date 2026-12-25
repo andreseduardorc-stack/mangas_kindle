@@ -10,13 +10,17 @@ import {
   BookOpen,
   HardDrive,
   Trash2,
+  LogOut,
+  Shield,
 } from 'lucide-react';
 import type { KindleSystemSettings, ReaderSettings } from '../types';
 import {
   storageUsage,
   listDownloadedChapters,
-  deleteAllChapters,
+  liberarCapitulosDelPerfil,
 } from '../services/offlineStore';
+import { currentProfile, logout } from '../services/profiles';
+import { rutaDe } from '../services/rutas';
 
 const gb = (bytes: number) =>
   bytes >= 1024 * 1024 * 1024
@@ -47,25 +51,74 @@ export const KindleQuickSettingsDrawer: React.FC<KindleQuickSettingsDrawerProps>
   } | null>(null);
   const [capitulos, setCapitulos] = useState(0);
 
+  // `capitulos` cuenta solo los de ESTE perfil: sin el filtro, «Liberar
+  // espacio» mostraba —y borraba— también lo que bajó otro lector del
+  // mismo aparato. El propio contador de MB (`storageUsage`) sí es del
+  // aparato entero: los bytes son compartidos y no hay forma honesta de
+  // partirlos por perfil.
   const refrescar = React.useCallback(() => {
     storageUsage().then(setEspacio);
-    listDownloadedChapters().then((m) => setCapitulos(m.length));
+
+    // MENOR 12: sin perfil (la sesión desapareció con la app todavía
+    // montada) no hay de quién contar capítulos: `''` no es un perfil, y
+    // preguntarle al almacén por él arriesgaba anotarlo como dueño más
+    // adelante, en `liberar()`. `storageUsage()` sí sigue siendo del
+    // aparato entero, no de un perfil, así que no se condiciona a esto.
+    //
+    // La rama sin perfil también resuelve por promesa, nunca con un
+    // `setCapitulos` síncrono: `refrescar` se llama desde un efecto
+    // (`isOpen`, abajo), y fijar estado síncronamente ahí dispara un
+    // render en cascada que el lint del proyecto marca.
+    const perfil = currentProfile()?.id;
+    const conteo = perfil ? listDownloadedChapters(perfil).then((m) => m.length) : Promise.resolve(0);
+    conteo.then(setCapitulos);
   }, []);
 
   useEffect(() => {
     if (isOpen) refrescar();
   }, [isOpen, refrescar]);
 
+  // Suelta solo lo de este perfil. Antes vaciaba los dos almacenes
+  // enteros (`deleteAllChapters`): con perfiles compartiendo aparato, eso
+  // convertía a cualquier lector en una bomba sobre las descargas de los
+  // demás. Vaciarlo todo de verdad queda para el panel de administración.
   async function liberar() {
+    // MENOR 12: sin perfil no hay de quién soltar nada. `''` como perfil
+    // acabaría anotado como dueño en vez de liberado, y ningún perfil real
+    // podría soltarlo nunca después.
+    const perfil = currentProfile()?.id;
+    if (!perfil) return;
+
     if (
       !window.confirm(
-        `Se borrarán los ${capitulos} capítulos descargados. Volverán a necesitar conexión para leerse. ¿Seguir?`
+        `Se quitarán tus ${capitulos} capítulos descargados. Los que no comparta ningún otro perfil se borran del dispositivo; volverás a necesitar conexión para esos. ¿Seguir?`
       )
     ) {
       return;
     }
-    await deleteAllChapters();
+    await liberarCapitulosDelPerfil(perfil);
     refrescar();
+  }
+
+  // Recarga a propósito, igual que el login en `EntrarView`: si el árbol
+  // de `App` no se remonta, sus efectos de persistencia seguirían vivos y
+  // escribirían el estado en memoria de este perfil sobre las claves del
+  // que entre después.
+  function salir() {
+    if (!window.confirm('¿Cerrar la sesión de este perfil?')) return;
+    logout();
+    location.reload();
+  }
+
+  // El único punto de entrada al panel: sin esto, solo se llega tecleando
+  // `#/admin` a mano. `rutaDe` en vez de una cadena escrita aquí, para que
+  // si el ancla del panel cambia algún día, este botón la siga sin que haga
+  // falta acordarse de actualizarlo también aquí. `App.tsx` ya decide qué
+  // enseñar con ese ancla —incluida la guarda de rol—, así que aquí no hay
+  // que repetir esa comprobación, solo decidir si el botón se ve.
+  function irAlPanelDeAdministracion() {
+    onClose();
+    location.hash = rutaDe({ vista: 'admin' });
   }
 
   if (!isOpen) return null;
@@ -230,7 +283,13 @@ export const KindleQuickSettingsDrawer: React.FC<KindleQuickSettingsDrawerProps>
             <span className="text-[#78746a]">
               {espacio === null
                 ? 'Calculando…'
-                : `${capitulos} capítulo${capitulos === 1 ? '' : 's'} • ${gb(espacio.usedBytes)} usados${
+                : // Dos cifras que no miden lo mismo, y se redactan por separado para
+                  // que no se lean como si lo fueran: `capitulos` es de este perfil;
+                  // `espacio.usedBytes` es del dispositivo entero, compartido entre
+                  // todos los perfiles (ver el comentario de `refrescar`, arriba).
+                  `${capitulos} capítulo${capitulos === 1 ? '' : 's'} descargado${
+                    capitulos === 1 ? '' : 's'
+                  } en tu perfil • el dispositivo entero ocupa ${gb(espacio.usedBytes)}${
                     espacio.quotaBytes ? ` de ${gb(espacio.quotaBytes)}` : ''
                   }`}
               {espacio && !espacio.persisted && capitulos > 0 && (
@@ -247,6 +306,33 @@ export const KindleQuickSettingsDrawer: React.FC<KindleQuickSettingsDrawerProps>
             <Trash2 className="w-3.5 h-3.5" />
             Liberar espacio
           </button>
+        </div>
+
+        {/* Perfil actual y cerrar sesión */}
+        <div className="mt-3 pt-3 border-t border-[#e2ddd0] flex items-center justify-between gap-3">
+          <div className="text-[11px] font-sans text-[#4a4740]">
+            <div className="font-medium">Perfil</div>
+            <span className="text-[#78746a]">{currentProfile()?.name ?? '—'}</span>
+          </div>
+
+          <div className="shrink-0 flex items-center gap-2">
+            {currentProfile()?.role === 'admin' && (
+              <button
+                onClick={irAlPanelDeAdministracion}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#d8d2be] bg-[#eeebd9] hover:bg-[#e4dfcd] text-[11px] font-sans font-semibold text-[#2c2b29] transition-colors"
+              >
+                <Shield className="w-3.5 h-3.5" />
+                Panel de administración
+              </button>
+            )}
+            <button
+              onClick={salir}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#d8d2be] bg-[#eeebd9] hover:bg-[#e4dfcd] text-[11px] font-sans font-semibold text-[#2c2b29] transition-colors"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Cerrar sesión
+            </button>
+          </div>
         </div>
 
         {/* Footer info bar */}

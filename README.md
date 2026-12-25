@@ -282,4 +282,80 @@ app lo pide en la primera descarga y avisa en los ajustes cuando no lo tiene.
 
 ---
 
+## Perfiles
+
+Varias personas pueden compartir este navegador sin leerse la biblioteca ni el progreso de las
+demás. Al abrir la web sin ninguna sesión aparece «¿Quién está leyendo?»
+(`src/components/EntrarView.tsx`): se elige un perfil con su clave, o se crea uno nuevo. El primer
+perfil que se crea en el navegador queda como **administrador** sin que nadie lo pida así —no hay
+otro momento en que decidirlo sea seguro—, y desde ahí entra al panel de `#/admin` (altas, bajas,
+claves, y cuánto espacio ocupa cada uno).
+
+### Qué separa, y qué no protege
+
+Esto reparte lecturas entre quienes comparten el mismo aparato. **No es un sistema de acceso y no
+hay que tratarlo como tal.** Las cuatro pantallas de `EntrarView.tsx` lo dicen en la propia web, no
+solo aquí (componente `Aviso`, el mismo en las cuatro):
+
+- Las claves se guardan **en claro** en `localStorage` (`kindle_profiles_v1`). Cualquiera que abra
+  las herramientas de desarrollo del navegador las lee tal cual.
+- No hay hash, ni límite de intentos, ni expiración de sesión (`src/services/profiles.ts`).
+  Añadir cualquiera de eso sería teatro de seguridad sobre un sitio estático sin servidor: daría la
+  sensación de que algo queda protegido cuando lo único que hay detrás es `localStorage`.
+- Ascender a administrador es tan fácil como editar `kindle_profiles_v1` a mano y poner
+  `"role":"admin"`. Está permitido a propósito: es la única forma de recuperar el panel si el
+  único administrador se corrompiera, y cerrarla sería peor que dejarla.
+
+Si una clave de aquí se reutiliza en un sitio donde sí importa, es esa clave la que queda
+comprometida, no solo el perfil de esta web.
+
+### Las claves por ámbito
+
+No todas las claves de `localStorage` son de una persona. Las cuatro que sí lo son llevan el id
+del perfil como sufijo (`clavePersonal()` en `src/services/storage.ts`); las demás son del aparato
+y las ve cualquier perfil que entre, porque repartirlas por perfil no protegería nada y solo
+llenaría antes la cuota.
+
+| Clave | Ámbito | Qué guarda |
+|---|---|---|
+| `kindle_manga_library_v2:<id>` | Personal | Biblioteca del perfil, con el progreso de lectura dentro de cada `Manga` (`currentChapterId`, `currentPage`, `progressPercent`…) |
+| `kindle_manga_bookmarks_v1:<id>` | Personal | Marcadores (el progreso de lectura NO vive aquí: ver la fila de arriba) |
+| `kindle_manga_reader_settings_v1:<id>` | Personal | Ajustes del lector (tema, modo, brillo…) |
+| `kindle_manga_sys_settings_v1:<id>` | Personal | Ajustes del Kindle simulado (wifi, batería…) |
+| `kindle_profiles_v1` | Aparato | La lista de perfiles, con su clave en claro |
+| `kindle_session_v1` | Aparato | Qué perfil tiene la sesión abierta ahora mismo |
+| `kindle_manga_chapters_v2` | Aparato | Caché de capítulos y páginas de Olympus: pública y pesada, no es de nadie en particular |
+| `olympus.cdn.v1` | Aparato | El host del CDN vigente (ver «Los slugs caducan», arriba) |
+| `kindle_adopted_v1` | Aparato | Si ya se repartió al primer perfil lo que había guardado antes de que existieran los perfiles, y a quién |
+| IndexedDB `mangas-offline` | Aparato, con dueños | Los bytes de los capítulos descargados, una sola vez por capítulo; el campo `owners` de cada registro dice qué perfiles lo pidieron (ver «Leer sin conexión», arriba, y `src/services/duenos.ts`) |
+
+Si algún día una de las cuatro claves personales necesitara cambiar de forma, la convención del
+proyecto es subir su versión (`_v2`, `_v3`…) en vez de reinterpretar lo que ya hay guardado con ese
+sufijo — igual que ya pasó una vez con `kindle_manga_library_v2`, antes incluso de que existieran
+los perfiles.
+
+### Las rutas del ancla
+
+La posición dentro de la app vive en el ancla de la URL, no en memoria: recargar deja donde
+estabas, y «atrás» del navegador funciona, porque cada pantalla tiene su propio hash
+(`src/services/rutas.ts`). En GitHub Pages el ancla ni siquiera llega al servidor, así que no hace
+falta ningún enrutador de verdad, solo saber traducir un hash a un estado y de vuelta.
+
+| Ancla | A dónde lleva |
+|---|---|
+| `#/inicio` | Pestaña Inicio |
+| `#/biblioteca` | Pestaña Biblioteca |
+| `#/descubrir` | Pestaña Descubrir |
+| `#/importar` | Pestaña Importar |
+| `#/serie/<id>` | Ficha de una serie |
+| `#/leer/<id>/<capítulo>/p/<página>` | El lector, en esa página exacta |
+| `#/admin` | Panel de administración (perfiles y espacio) |
+
+Una ruta que ya no existe —el manga o el capítulo que señalaba se borró entre que alguien guardó
+el enlace y lo abre— no deja la app colgada: `resolverRutaMuerta()` cae a la ficha de la serie si
+falta el capítulo, o a Inicio si falta el manga. Un hash que no se entiende en absoluto —vacío, mal
+formado— también cae a Inicio, sin lanzar.
+
+---
+
 Proyecto personal, sin relación con Olympus Scanlation.

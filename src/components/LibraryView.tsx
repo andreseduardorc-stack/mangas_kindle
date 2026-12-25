@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import type { Manga } from '../types';
 import { listDownloadedChapters } from '../services/offlineStore';
+import { currentProfile } from '../services/profiles';
 
 const mb = (bytes: number) => `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 
@@ -32,13 +33,16 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
   // Lo descargado se pregunta al almacén, no al campo `downloaded` del manga:
   // ese campo nunca reflejó nada real y se quedaba desfasado en cuanto se
-  // borraba un capítulo.
+  // borraba un capítulo. Con perfil: sin él, `listDownloadedChapters` trae
+  // lo de todos, y esta vista enseñaría como propio lo que bajó otro lector
+  // del mismo aparato (el mismo fallo que ya apareció en la ficha).
   const [descargado, setDescargado] = useState<Record<string, { caps: number; bytes: number }>>({});
 
   useEffect(() => {
     let vivo = true;
+    const perfil = currentProfile()?.id ?? '';
 
-    listDownloadedChapters().then((metas) => {
+    listDownloadedChapters(perfil).then((metas) => {
       if (!vivo) return;
       const porSerie: Record<string, { caps: number; bytes: number }> = {};
       for (const m of metas) {
